@@ -124,6 +124,7 @@ impl ExportError {
     fn audio(media: &Path, operation: &'static str, error: RenderError) -> Self {
         match error {
             RenderError::Cancelled => Self::Cancelled,
+            RenderError::Write(e) if e.kind() == io::ErrorKind::Interrupted => Self::Cancelled,
             source => Self::Audio {
                 file: file_name(media),
                 operation,
@@ -208,28 +209,32 @@ impl OutputPolicy {
         }
     }
 
-    fn commit(self, staged: StagedFile) -> Result<(), ExportError> {
+    fn commit(self, staged: StagedFile, cancel: &AtomicBool) -> Result<(), ExportError> {
         if self == Self::Replace {
             return staged.commit().map_err(ExportError::Write);
         }
         let path = staged.destination().to_path_buf();
-        staged.commit_new().map_err(|error| {
+        staged.commit_new_cancellable(cancel).map_err(|error| {
             if error.kind() == io::ErrorKind::AlreadyExists {
                 ExportError::Conflict(path)
             } else {
-                ExportError::Write(error)
+                ExportError::write_or_cancelled(error)
             }
         })
     }
 
-    fn commit_sidecar(self, staged: StagedFile) -> io::Result<()> {
+    fn commit_sidecar(self, staged: StagedFile, cancel: &AtomicBool) -> io::Result<()> {
         if self == Self::Replace {
             return staged.commit();
         }
         let path = staged.destination().to_path_buf();
-        match staged.commit_new() {
+        match staged.commit_new_cancellable(cancel) {
             // Another export finished rendering the same content-addressed file.
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_file() => Ok(()),
+            Err(error)
+                if error.kind() == io::ErrorKind::AlreadyExists && complete_sidecar(&path) =>
+            {
+                Ok(())
+            }
             result => result,
         }
     }
@@ -239,6 +244,7 @@ impl OutputPolicy {
         path: &Path,
         contents: impl AsRef<[u8]>,
         executable: bool,
+        cancel: &AtomicBool,
     ) -> Result<(), ExportError> {
         let staged = StagedFile::new(path).map_err(ExportError::Write)?;
         std::fs::write(staged.path(), contents).map_err(ExportError::Write)?;
@@ -249,7 +255,7 @@ impl OutputPolicy {
         }
         #[cfg(not(unix))]
         let _ = executable;
-        self.commit(staged)
+        self.commit(staged, cancel)
     }
 }
 
@@ -331,6 +337,77 @@ pub fn export_prepared_many_new(
     let artifacts = export_batch(request, progress, OutputPolicy::Protect)?;
     check_cancel(cancel)?;
     Ok(artifacts)
+}
+
+/// Exports to an existing folder, replacing previous deliverables while
+/// reusing complete prepared audio sidecars.
+pub fn export_prepared_many_replacing(
+    request: ExportBatchRequest<'_>,
+    progress: Option<&mut dyn FnMut(ExportJobProgress)>,
+) -> Result<Vec<ExportArtifact>, ExportError> {
+    let cancel = request.cancel;
+    check_export_directory(request.directory)?;
+    let artifacts = export_batch(request, progress, OutputPolicy::Replace)?;
+    check_cancel(cancel)?;
+    Ok(artifacts)
+}
+
+/// Returns existing deliverable paths in `directory` that a protected export
+/// would collide with.
+pub fn export_conflicts(
+    timelines: &[ExportTimeline],
+    directory: &Path,
+    options: &ExportOptions,
+) -> Result<Vec<PathBuf>, ExportError> {
+    let mut paths = Vec::new();
+    match timelines {
+        [] => return Ok(paths),
+        [timeline] => {
+            for &format in &options.formats {
+                paths.push(document_path(directory, format));
+            }
+            if options.include_media_files {
+                let combined = timeline.combined();
+                for plan in media_file_plans(&combined, &directory.join("Media Files")) {
+                    paths.push(plan.url);
+                }
+            }
+        }
+        many => {
+            for &format in options
+                .formats
+                .iter()
+                .filter(|&&format| is_batch_document(format))
+            {
+                paths.push(document_path(directory, format));
+            }
+            for (index, timeline) in many.iter().enumerate() {
+                let seq_dir = directory.join(sequence_folder(index, &timeline.name));
+                for &format in options
+                    .formats
+                    .iter()
+                    .filter(|&&format| !is_batch_document(format))
+                {
+                    paths.push(document_path(&seq_dir, format));
+                }
+                if options.include_media_files {
+                    let combined = timeline.combined();
+                    for plan in media_file_plans(&combined, &seq_dir.join("Media Files")) {
+                        paths.push(plan.url);
+                    }
+                }
+            }
+        }
+    }
+    let mut existing = Vec::new();
+    for path in paths {
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => existing.push(path),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(ExportError::Write(error)),
+        }
+    }
+    Ok(existing)
 }
 
 #[derive(Default)]
@@ -456,14 +533,14 @@ fn export_batch(
         )
         .map_err(ExportError::Document)?;
         let artifact = document_artifact(directory, TimelineExportFormat::PremiereXML);
-        policy.write(&artifact.url, &xml, false)?;
+        policy.write(&artifact.url, &xml, false, cancel)?;
         artifacts.push(artifact);
     }
     if !batch.final_cut.is_empty() {
         let xml = align_core::export::fcpxml::combine_documents(&batch.final_cut)
             .map_err(ExportError::Document)?;
         let artifact = document_artifact(directory, TimelineExportFormat::FinalCutProXML);
-        policy.write(&artifact.url, &xml, false)?;
+        policy.write(&artifact.url, &xml, false, cancel)?;
         artifacts.push(artifact);
     }
     if !batch.aaf.is_empty() {
@@ -625,8 +702,14 @@ impl<'a> SequenceExport<'a> {
         check_cancel(cancel)?;
 
         let prepared = &plan.timeline;
-        let mut artifacts =
-            write_artifacts(prepared, directory, options, policy, batch.as_deref_mut())?;
+        let mut artifacts = write_artifacts(
+            prepared,
+            directory,
+            options,
+            policy,
+            cancel,
+            batch.as_deref_mut(),
+        )?;
         if options.wants(TimelineExportFormat::Aaf) {
             let manifest = crate::aaf::timeline_manifest_with_frame_rate(
                 prepared,
@@ -748,6 +831,55 @@ impl Progress<'_> {
 }
 
 // ------------------------------------------------------------ audio plan
+
+/// An exclusive copy can be visible while still in progress, or truncated
+/// after a disconnect. Our RIFF and RF64 writers put the PCM chunk last and
+/// patch the container size on finalize.
+fn complete_sidecar(path: &Path) -> bool {
+    if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(Some(mut chunks)) = align_core::wav::Chunks::new(&mut file) else {
+        return false;
+    };
+    while let Some(chunk) = chunks.next_chunk() {
+        if &chunk.id == b"data" {
+            return chunks
+                .declared_riff_size()
+                .and_then(|size| size.checked_add(8))
+                == Some(chunks.length())
+                && chunk.offset.checked_add(chunk.size) == Some(chunks.length());
+        }
+    }
+    false
+}
+
+/// True when `path` is a regular file that looks like a truncated/corrupt
+/// WAVE sidecar left behind by an interrupted write, so Align can safely
+/// re-render and replace it while still refusing to touch unrelated files,
+/// symlinks, or directories.
+fn incomplete_sidecar(path: &Path) -> bool {
+    use std::io::Read;
+
+    if !path.symlink_metadata().is_ok_and(|m| m.is_file()) || complete_sidecar(path) {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut prefix = [0u8; 4];
+    let Ok(count) = file.read(&mut prefix) else {
+        return false;
+    };
+    if count == 0 {
+        return true;
+    }
+    let head = &prefix[..count];
+    b"RIFF".starts_with(head) || b"RF64".starts_with(head) || b"BW64".starts_with(head)
+}
 
 /// Version of the prepared-audio formats, part of every sidecar's identity:
 /// a change to how sidecars are rendered never reuses an older file.
@@ -1014,17 +1146,25 @@ impl AudioJob {
             Some(parent) => std::fs::create_dir_all(parent).map_err(ExportError::Write),
             None => Ok(()),
         };
-        let commit = |staged| policy.commit_sidecar(staged);
         match &self.kind {
             AudioJobKind::Drift {
                 destination,
                 points,
             } => {
-                if destination.is_file() {
+                if complete_sidecar(destination) {
                     return Ok(());
                 }
-                policy.check(destination)?;
+                let repair = incomplete_sidecar(destination);
+                if !repair {
+                    policy.check(destination)?;
+                }
                 create_parent(destination)?;
+                let sidecar_policy = if repair {
+                    OutputPolicy::Replace
+                } else {
+                    policy
+                };
+                let commit = |staged| sidecar_policy.commit_sidecar(staged, cancel);
                 render_drift_with_commit(backend, &self.media, destination, points, cancel, commit)
                     .map_err(|e| ExportError::audio(&self.media, "drift-corrected", e))
             }
@@ -1039,17 +1179,28 @@ impl AudioJob {
                 let missing: Vec<_> = outputs
                     .iter()
                     .enumerate()
-                    .filter(|(_, path)| !path.is_file())
+                    .filter(|(_, path)| !complete_sidecar(path))
                     .map(|(channel, path)| (channel, path.as_path()))
                     .collect();
-                for (_, path) in &missing {
-                    if !path.is_file() {
+                let mut repair_paths: HashSet<&Path> = HashSet::new();
+                for &(_, path) in &missing {
+                    if incomplete_sidecar(path) {
+                        repair_paths.insert(path);
+                    } else {
                         policy.check(path)?;
                     }
                 }
                 if let Some((_, first)) = missing.first() {
                     create_parent(first)?;
                 }
+                let commit = |staged: StagedFile| {
+                    let sidecar_policy = if repair_paths.contains(staged.destination()) {
+                        OutputPolicy::Replace
+                    } else {
+                        policy
+                    };
+                    sidecar_policy.commit_sidecar(staged, cancel)
+                };
                 render_channels_with_commit(
                     backend,
                     source,
@@ -1084,14 +1235,10 @@ fn write_aaf_manifest(
         .map_err(ExportError::Write)?
         .into_temp_path();
     std::fs::write(&manifest_path, bytes).map_err(ExportError::Write)?;
-    if policy == OutputPolicy::Replace {
-        crate::aaf::write_audio(&manifest_path, url, cancel)?;
-        return Ok(());
-    }
     let staged = StagedFile::new(url).map_err(ExportError::Write)?;
     crate::aaf::write_audio(&manifest_path, staged.path(), cancel)?;
     check_cancel(cancel)?;
-    policy.commit(staged)
+    policy.commit(staged, cancel)
 }
 
 #[derive(Clone, Debug)]
@@ -1228,7 +1375,7 @@ fn export_media_file(
     match crate::remux::replace_audio(&plan.video_url, staged.path(), &audio, cancel) {
         Ok(()) => {
             check_cancel(cancel)?;
-            policy.commit(staged)?;
+            policy.commit(staged, cancel)?;
             return Ok(plan.url.clone());
         }
         Err(crate::remux::RemuxError::Unsupported(_)) => {}
@@ -1279,7 +1426,7 @@ fn export_media_file(
         ));
     }
     check_cancel(cancel)?;
-    policy.commit(staged)?;
+    policy.commit(staged, cancel)?;
     Ok(plan.url.clone())
 }
 
@@ -1291,6 +1438,7 @@ fn write_artifacts(
     directory: &Path,
     options: &ExportOptions,
     policy: OutputPolicy,
+    cancel: &AtomicBool,
     mut batch: Option<&mut BatchDocuments>,
 ) -> Result<Vec<ExportArtifact>, ExportError> {
     let media_bins = options.media_bins;
@@ -1337,6 +1485,7 @@ fn write_artifacts(
             &artifact.url,
             bytes,
             format == TimelineExportFormat::ResolveScript,
+            cancel,
         )?;
         artifacts.push(artifact);
     }
@@ -1547,6 +1696,142 @@ mod tests {
         assert!(dir.join("Sequence 01 – First_cut").is_dir());
         assert!(dir.join("Sequence 02 – Second cut").is_dir());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn protected_export_reuses_complete_drift_audio_repairs_truncated_and_preserves_unrelated() {
+        use TimelineExportFormat::{PremiereXML, ResolveOTIO};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut clip = item("recording", MediaKind::Audio, 0.0, 3.0);
+        clip.clip.url = dir.path().join("recording.wav");
+        clip.mapping_points[1].island = MediaTime::seconds(3.03);
+        clip.mapping_rate = 1.01;
+        let mut writer = hound::WavWriter::create(
+            &clip.clip.url,
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for i in 0..3 * 48_000 * 2 {
+            writer.write_sample(i as i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        let timelines = [ExportTimeline::new(
+            vec![ExportIsland {
+                id: 0,
+                clips: vec![clip],
+                duration: 3.03,
+            }],
+            MediaTime::new(1, 25),
+            "drift",
+        )];
+        let export = |format, replace| {
+            let request = ExportBatchRequest {
+                backend: &crate::portable::PortableBackend,
+                timelines: &timelines,
+                directory: dir.path(),
+                options: &ExportOptions {
+                    formats: vec![format],
+                    ..ExportOptions::default()
+                },
+                cancel: &AtomicBool::new(false),
+            };
+            if replace {
+                export_prepared_many_replacing(request, None)
+            } else {
+                export_prepared_many_new(request, None)
+            }
+        };
+        let xml = export(PremiereXML, false).unwrap().remove(0).url;
+        assert_eq!(xml, document_path(dir.path(), PremiereXML));
+        let audio = std::fs::read_dir(dir.path().join("Corrected Audio"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("recording")
+            })
+            .unwrap();
+        assert_eq!(hound::WavReader::open(&audio).unwrap().duration(), 145_440);
+        let file = std::fs::File::options().write(true).open(&audio).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(946684800))
+            .unwrap();
+        let stamp = file.metadata().unwrap().modified().unwrap();
+
+        // Exporting another format reuses the complete sidecar without rewriting it.
+        let otio = export(ResolveOTIO, false).unwrap().remove(0).url;
+        assert_eq!(otio, document_path(dir.path(), ResolveOTIO));
+        let doc = std::fs::read_to_string(&otio).unwrap();
+        assert!(doc.contains(audio.file_name().unwrap().to_str().unwrap()));
+        assert_eq!(audio.metadata().unwrap().modified().unwrap(), stamp);
+
+        // Replacing an existing deliverable reports the conflict first, then
+        // overwrites the timeline while still reusing the complete sidecar.
+        let options = ExportOptions {
+            formats: vec![PremiereXML, ResolveOTIO],
+            ..ExportOptions::default()
+        };
+        let conflicts = export_conflicts(&timelines, dir.path(), &options).unwrap();
+        assert_eq!(conflicts, vec![xml.clone(), otio.clone()]);
+        assert!(matches!(export(ResolveOTIO, false), Err(ExportError::Conflict(p)) if p == otio));
+        export(ResolveOTIO, true).unwrap();
+        assert_eq!(audio.metadata().unwrap().modified().unwrap(), stamp);
+
+        // A truncated WAV sidecar is repaired automatically on re-export.
+        std::fs::remove_file(&otio).unwrap();
+        file.set_len(1024).unwrap();
+        drop(file);
+        assert!(!complete_sidecar(&audio));
+        assert!(incomplete_sidecar(&audio));
+        export(ResolveOTIO, false).unwrap();
+        assert_eq!(hound::WavReader::open(&audio).unwrap().duration(), 145_440);
+
+        // An unfinalized header-only WAV (riff_size = 0, data_size = 0) is also
+        // treated as incomplete and repaired.
+        std::fs::remove_file(&otio).unwrap();
+        let mut header_only = std::fs::read(&audio).unwrap();
+        header_only.truncate(80);
+        header_only[4..8].copy_from_slice(&0u32.to_le_bytes());
+        header_only[76..80].copy_from_slice(&0u32.to_le_bytes());
+        std::fs::write(&audio, &header_only).unwrap();
+        assert!(!complete_sidecar(&audio));
+        assert!(incomplete_sidecar(&audio));
+        export(ResolveOTIO, false).unwrap();
+        assert_eq!(hound::WavReader::open(&audio).unwrap().duration(), 145_440);
+
+        // An unrelated non-WAV file at the sidecar path is never overwritten.
+        std::fs::remove_file(&otio).unwrap();
+        std::fs::write(&audio, b"user notes").unwrap();
+        assert!(!complete_sidecar(&audio));
+        assert!(!incomplete_sidecar(&audio));
+        assert!(matches!(export(ResolveOTIO, false), Err(ExportError::Conflict(p)) if p == audio));
+        assert!(!otio.exists());
+        assert_eq!(std::fs::read(&audio).unwrap(), b"user notes");
+
+        // Replacing still fails cleanly if the folder disappeared.
+        let missing = dir.path().join("disconnected");
+        let missing_err = export_prepared_many_replacing(
+            ExportBatchRequest {
+                backend: &crate::portable::PortableBackend,
+                timelines: &timelines,
+                directory: &missing,
+                options: &options,
+                cancel: &AtomicBool::new(false),
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            missing_err,
+            ExportError::DestinationUnavailable { path, .. } if path == missing
+        ));
     }
 
     #[test]

@@ -312,6 +312,7 @@ impl AlignApp {
                         this.projects.clear();
                         this.timeline_transitions.clear();
                         this.clear_export_select();
+                        this.export_conflict = None;
                         this.clear_settings_select();
                         this.data.restore_project(
                             opened.session,

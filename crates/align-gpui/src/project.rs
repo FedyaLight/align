@@ -493,11 +493,13 @@ fn write(destination: &Destination, snapshot: &Snapshot, mode: SaveMode) -> io::
         title: snapshot.session.title(),
         managed_path: destination.managed.then(|| path.clone()),
     };
-    let temp = tempfile::Builder::new()
-        .prefix(".align-project-")
-        .tempfile_in(parent)?;
+    let staged = align_core::staged::StagedFile::new(path)?;
     {
-        let mut output = BufWriter::new(temp.as_file());
+        let file = File::options()
+            .write(true)
+            .truncate(true)
+            .open(staged.path())?;
+        let mut output = BufWriter::new(&file);
         output.write_all(b"{\"header\":")?;
         serde_json::to_writer(&mut output, &header)?;
         output.write_all(b",\n\"session\":")?;
@@ -506,17 +508,17 @@ fn write(destination: &Destination, snapshot: &Snapshot, mode: SaveMode) -> io::
         serde_json::to_writer(&mut output, &snapshot.placements)?;
         output.write_all(b"}\n")?;
         output.flush()?;
+        if file.metadata()?.len() > MAX_BYTES {
+            return Err(io::Error::other(
+                "The project exceeds the supported file size.",
+            ));
+        }
+        file.sync_all()?;
     }
-    if temp.as_file().metadata()?.len() > MAX_BYTES {
-        return Err(io::Error::other(
-            "The project exceeds the supported file size.",
-        ));
-    }
-    temp.as_file().sync_all()?;
     if replacing {
-        temp.persist(path).map_err(|error| error.error)?;
+        staged.commit()?;
     } else {
-        temp.persist_noclobber(path).map_err(|error| error.error)?;
+        staged.commit_new()?;
     }
     Ok(())
 }

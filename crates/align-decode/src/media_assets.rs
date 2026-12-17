@@ -176,7 +176,7 @@ fn copy_atomic(
     if !protect_existing {
         return staged.commit();
     }
-    match staged.commit_new() {
+    match staged.commit_new_cancellable(cancel) {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             reuse_retained_media(source_path, destination, cancel)
         }

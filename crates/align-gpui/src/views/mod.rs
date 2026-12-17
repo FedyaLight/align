@@ -76,11 +76,18 @@ struct SyncProgress {
     sequence_count: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ExportConflict {
+    pub(super) directory: PathBuf,
+    pub(super) paths: Vec<PathBuf>,
+}
+
 enum ExportMsg {
     Progress {
         label: String,
         fraction: f32,
     },
+    Conflict(ExportConflict),
     Done {
         directory: PathBuf,
         result: Result<Vec<ExportArtifact>, ExportError>,
@@ -543,6 +550,9 @@ pub struct AlignApp {
     feedback_error: Option<SharedString>,
     /// The update card was closed; the About panel still offers the update.
     update_notice_dismissed: bool,
+    /// Pending overwrite confirmation when the chosen export folder already
+    /// contains deliverables from an earlier export.
+    export_conflict: Option<ExportConflict>,
 }
 
 impl Focusable for AlignApp {
@@ -560,6 +570,7 @@ impl AlignApp {
     /// not one: the timeline beside it previews its options.
     fn dialog_open(&self) -> bool {
         self.show_problem_report
+            || self.export_conflict.is_some()
             || self.app_menu.is_some()
             || self.data.menu.is_some()
             || self.data.show_path_fixer
@@ -628,6 +639,7 @@ impl AlignApp {
             feedback_notice_pending: crate::feedback::notice_pending(),
             feedback_error: None,
             update_notice_dismissed: false,
+            export_conflict: None,
         };
         app.export_inputs
             .set_labels(&app.data.export_baseline().labels, cx);
@@ -648,6 +660,7 @@ impl AlignApp {
         }
         self.data.clear();
         self.projects.clear();
+        self.export_conflict = None;
         self.export_inputs
             .set_labels(&self.data.export_baseline().labels, cx);
         cx.notify();
@@ -1255,6 +1268,7 @@ impl AlignApp {
         self.export_sidebar_exit.cancel();
         self.export_reveals_closing.clear();
         self.clear_export_select();
+        self.export_conflict = None;
         self.data.show_search_quality = false;
         self.search_quality_exit.cancel();
         self.data.export_started = false;
@@ -1508,12 +1522,14 @@ impl AlignApp {
             return;
         }
         self.clear_export_select();
+        self.export_conflict = None;
         let exit = self.export_sidebar_exit.start();
         cx.notify();
         self.after(SIDEBAR_CLOSE_MS, cx, move |this| {
             if this.export_sidebar_exit.finish(exit) {
                 this.data.show_export = false;
                 this.clear_export_select();
+                this.export_conflict = None;
             }
         });
     }
@@ -1570,6 +1586,7 @@ impl AlignApp {
         self.data.show_export = false;
         self.export_sidebar_exit.cancel();
         self.clear_export_select();
+        self.export_conflict = None;
         self.data.show_path_fixer = true;
         self.data.error = None;
         self.data.menu = None;
@@ -1768,13 +1785,27 @@ impl AlignApp {
                     return;
                 }
                 this.data.export_dir = Some(dir);
+                this.export_conflict = None;
                 cx.notify();
             });
         })
         .detach();
     }
 
+    fn dismiss_export_conflict(&mut self, cx: &mut Context<Self>) {
+        self.export_conflict = None;
+        cx.notify();
+    }
+
     fn begin_export(&mut self, cx: &mut Context<Self>) {
+        self.start_export(false, cx);
+    }
+
+    fn begin_export_replacing(&mut self, cx: &mut Context<Self>) {
+        self.start_export(true, cx);
+    }
+
+    fn start_export(&mut self, replace_existing: bool, cx: &mut Context<Self>) {
         let (Some(dir), formats) = (self.data.export_dir.clone(), self.data.export_targets())
         else {
             return;
@@ -1785,6 +1816,7 @@ impl AlignApp {
         let Some(result) = self.data.result.clone() else {
             return;
         };
+        self.export_conflict = None;
         use align_core::export_model::{ExportAssemblyOptions, ExportTimeline};
         let sequence_name = ExportInputs::value(&self.export_inputs.sequence_name, cx);
         let synced_symbol = ExportInputs::value(&self.export_inputs.synced_symbol, cx);
@@ -1890,16 +1922,30 @@ impl AlignApp {
                     ..Default::default()
                 },
             };
-            let result = align_decode::export::export_prepared_many_new(
-                align_decode::export::ExportBatchRequest {
-                    backend: pipeline.backend(),
-                    timelines: &timelines,
-                    directory: &dir,
-                    options: &options,
-                    cancel: &cancel,
-                },
-                Some(&mut progress),
-            );
+            let request = align_decode::export::ExportBatchRequest {
+                backend: pipeline.backend(),
+                timelines: &timelines,
+                directory: &dir,
+                options: &options,
+                cancel: &cancel,
+            };
+            let result = if replace_existing {
+                align_decode::export::export_prepared_many_replacing(request, Some(&mut progress))
+            } else {
+                align_decode::export::export_prepared_many_new(request, Some(&mut progress))
+            };
+            if !replace_existing && let Err(ExportError::Conflict(first)) = &result {
+                let mut paths = align_decode::export::export_conflicts(&timelines, &dir, &options)
+                    .unwrap_or_default();
+                if paths.is_empty() {
+                    paths.push(first.clone());
+                }
+                let _ = tx.unbounded_send(ExportMsg::Conflict(ExportConflict {
+                    directory: dir,
+                    paths,
+                }));
+                return;
+            }
             let _ = tx.unbounded_send(ExportMsg::Done {
                 directory: dir,
                 result,
@@ -1908,7 +1954,7 @@ impl AlignApp {
         let view = cx.entity();
         cx.spawn(async move |_, cx| {
             while let Some(msg) = rx.next().await {
-                let finished = matches!(msg, ExportMsg::Done { .. });
+                let finished = matches!(msg, ExportMsg::Done { .. } | ExportMsg::Conflict(_));
                 let _ = view.update(cx, |this, cx| {
                     if this.data.generation == generation {
                         this.apply_export_msg(msg);
@@ -1928,6 +1974,12 @@ impl AlignApp {
             ExportMsg::Progress { label, fraction } => {
                 self.data.status = label;
                 self.data.progress = fraction;
+            }
+            ExportMsg::Conflict(conflict) => {
+                self.data.operation = Operation::Ready;
+                self.data.export_started = false;
+                self.data.status = "Export paused: existing files found.".to_string();
+                self.export_conflict = Some(conflict);
             }
             ExportMsg::Done {
                 directory,

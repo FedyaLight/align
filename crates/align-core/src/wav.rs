@@ -45,8 +45,10 @@ pub struct Chunk {
 pub struct Chunks<'a> {
     file: &'a mut std::fs::File,
     container: [u8; 4],
+    riff_size_32: u32,
     length: u64,
     next: Option<u64>,
+    riff_size_64: Option<u64>,
     data_size_64: Option<u64>,
 }
 
@@ -61,11 +63,14 @@ impl<'a> Chunks<'a> {
         if !matches!(&container, b"RIFF" | b"RF64" | b"BW64") || &header[8..12] != b"WAVE" {
             return Ok(None);
         }
+        let riff_size_32 = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
         Ok(Some(Self {
             file,
             container,
+            riff_size_32,
             length,
             next: Some(12),
+            riff_size_64: None,
             data_size_64: None,
         }))
     }
@@ -78,6 +83,15 @@ impl<'a> Chunks<'a> {
     /// The file length when the walk started.
     pub fn length(&self) -> u64 {
         self.length
+    }
+
+    /// Declared container size from the `RIFF` header or `ds64` chunk, once seen.
+    pub fn declared_riff_size(&self) -> Option<u64> {
+        if matches!(&self.container, b"RF64" | b"BW64") && self.riff_size_32 == u32::MAX {
+            self.riff_size_64
+        } else {
+            Some(u64::from(self.riff_size_32))
+        }
     }
 
     /// The next chunk, or `None` at the end of the walk.
@@ -104,8 +118,10 @@ impl<'a> Chunks<'a> {
         if &id == b"ds64"
             && size >= 16
             && let Ok(sizes) = self.read(&chunk, 16)
+            && let Ok(riff) = sizes[0..8].try_into()
             && let Ok(data) = sizes[8..16].try_into()
         {
+            self.riff_size_64 = Some(u64::from_le_bytes(riff));
             self.data_size_64 = Some(u64::from_le_bytes(data));
         }
         self.next = chunk

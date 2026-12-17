@@ -14,8 +14,8 @@ use super::operation::{
     stage_settings_panel, warning_banner, warning_details,
 };
 use super::panels::{
-    about_panel, agent_setup_panel, error_alert, feedback_notice, problem_report_panel,
-    update_notice,
+    about_panel, agent_setup_panel, error_alert, export_conflict_alert, feedback_notice,
+    problem_report_panel, update_notice,
 };
 use super::settings::{
     export_select_dismiss_layer, search_quality_dismiss_layer, search_settings_panel,
@@ -155,6 +155,10 @@ impl Render for AlignApp {
                 if key == "escape" && this.data.show_search_settings && !this.data.settings_changed
                 {
                     this.finish_search_settings(cx);
+                    return;
+                }
+                if key == "escape" && this.export_conflict.is_some() {
+                    this.dismiss_export_conflict(cx);
                     return;
                 }
                 if key == "escape" && this.data.error.is_some() {
@@ -420,6 +424,13 @@ impl Render for AlignApp {
                     &self.path_fixer_inputs,
                     (f32::from(window.viewport_size().height) - 64.).max(200.),
                 ),
+            ));
+        }
+        if modals_visible && let Some(conflict) = &self.export_conflict {
+            root = root.child(overlay(
+                &theme,
+                "overlay-export-conflict",
+                export_conflict_alert(cx, &theme, conflict),
             ));
         }
         if modals_visible && self.data.error.is_some() {
