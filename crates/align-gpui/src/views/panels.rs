@@ -723,9 +723,15 @@ mod tests {
             export_conflict_summary(&dir, &[otio.clone(), mov.clone()]),
             "“Align – DaVinci Resolve.otio” and 1 other file already exist in “Exports”. Replacing will overwrite existing export files in this folder."
         );
+        let nested = PathBuf::from("Media Files")
+            .join("C001 – clean audio – 12345678.mov")
+            .to_string_lossy()
+            .into_owned();
         assert_eq!(
             export_conflict_summary(&dir, &[mov, otio, dir.join("Align.aaf")]),
-            "“Media Files/C001 – clean audio – 12345678.mov” and 2 other files already exist in “Exports”. Replacing will overwrite existing export files in this folder."
+            format!(
+                "“{nested}” and 2 other files already exist in “Exports”. Replacing will overwrite existing export files in this folder."
+            )
         );
     }
 }
