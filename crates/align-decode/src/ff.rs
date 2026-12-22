@@ -17,6 +17,33 @@ use crate::DecodeError;
 use crate::backend::{AudioStreamProbe, ProbeReport, VideoProbe};
 use crate::process::command;
 
+const MAX_WINDOW_PROCESSES: usize = 4;
+static WINDOW_PROCESSES: (std::sync::Mutex<usize>, std::sync::Condvar) =
+    (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+struct WindowPermit;
+
+impl WindowPermit {
+    fn acquire() -> Self {
+        let (lock, ready) = &WINDOW_PROCESSES;
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= MAX_WINDOW_PROCESSES {
+            active = ready.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+        *active += 1;
+        Self
+    }
+}
+
+impl Drop for WindowPermit {
+    fn drop(&mut self) {
+        let (lock, ready) = &WINDOW_PROCESSES;
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *active -= 1;
+        ready.notify_one();
+    }
+}
+
 /// Locate `ffprobe`/`ffmpeg`: explicit env override → executable's dir
 /// (bundled sidecar layout) → PATH.
 pub fn resolve_bin(env_var: &str, name: &str) -> Option<PathBuf> {
@@ -740,7 +767,8 @@ impl<T: PipeSample> PcmPipe<T> {
             let bytes = ((duration * rate).round() as usize)
                 .checked_mul(channels)?
                 .checked_mul(4)?;
-            if start < 4. || !(1..=16 * 1024 * 1024).contains(&bytes) || !path.is_file() {
+            let max_sparse_bytes = (16 * 1024 * 1024).max(channels.min(32) * 2 * 1024 * 1024);
+            if start < 4. || !(1..=max_sparse_bytes).contains(&bytes) || !path.is_file() {
                 return None;
             }
             let format_name = format?["format_name"].as_str()?;
@@ -871,6 +899,287 @@ fn complete_frame_bytes(bytes: usize, channels: usize) -> Result<usize, DecodeEr
 /// A window duration that reaches the end of any file.
 pub(crate) const WHOLE_FILE: f64 = 1e9;
 
+#[cfg(not(unix))]
+pub(crate) fn fingerprint_tracks(
+    _path: &Path,
+    _sources: &[align_core::AudioAnalysisSource],
+    _consume: crate::backend::TrackConsumer<'_>,
+) -> Option<Result<(), DecodeError>> {
+    None
+}
+
+#[cfg(unix)]
+pub(crate) fn fingerprint_tracks(
+    path: &Path,
+    sources: &[align_core::AudioAnalysisSource],
+    consume: crate::backend::TrackConsumer<'_>,
+) -> Option<Result<(), DecodeError>> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::Duration;
+
+    if !(2..=16).contains(&sources.len()) || !path.is_file() {
+        return None;
+    }
+    let bin = ffmpeg_bin()?;
+    let raw = probe_json(path).ok()?;
+    let header: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    let probe = parse_header(&header)?;
+    if apple_gapless(path, &header).is_some() {
+        return None;
+    }
+    let absolute = header["format"]["format_name"]
+        .as_str()
+        .is_some_and(|n| matches!(n, "mpegts" | "mxf"));
+    let format_start = num(&header["format"]["start_time"]);
+    let mut streams = Vec::with_capacity(sources.len());
+    for source in sources {
+        let stream = probe.audio_streams.get(source.stream_index())?;
+        if !stream.sample_rate.is_finite()
+            || stream.sample_rate <= 0.0
+            || stream.channels == 0
+            || stream.decoder_delay != 0.0
+        {
+            return None;
+        }
+        if absolute {
+            let start = header["streams"]
+                .as_array()?
+                .iter()
+                .filter(|s| s["codec_type"] == "audio")
+                .nth(source.stream_index())
+                .and_then(|s| num(&s["start_time"]))?;
+            if start > format_start? {
+                return None;
+            }
+        }
+        streams.push((stream.sample_rate, stream.channels, *source));
+    }
+
+    Some((|| {
+        let temp = tempfile::tempdir().map_err(DecodeError::Io)?;
+        let mut paths = Vec::with_capacity(streams.len());
+        for slot in 0..streams.len() {
+            let fifo = temp.path().join(format!("s{slot}.pcm"));
+            let name = std::ffi::CString::new(fifo.as_os_str().as_bytes())
+                .map_err(|_| DecodeError::InvalidPcm)?;
+            if unsafe { libc::mkfifo(name.as_ptr(), 0o600) } != 0 {
+                return Err(DecodeError::Io(std::io::Error::last_os_error()));
+            }
+            paths.push(fifo);
+        }
+        let mut cmd = command(&bin);
+        cmd.args(["-v", "error", "-hide_banner"]);
+        if absolute {
+            cmd.arg("-copyts");
+        }
+        cmd.arg("-i").arg(path);
+        for (slot, (_, channels, source)) in streams.iter().enumerate() {
+            cmd.args(["-map", &format!("0:a:{}", source.stream_index()), "-vn"])
+                .args([
+                    "-f",
+                    "f32le",
+                    "-acodec",
+                    "pcm_f32le",
+                    "-ac",
+                    &channels.to_string(),
+                    "-y",
+                ])
+                .arg(&paths[slot]);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().map_err(DecodeError::Io)?;
+        let opened: Vec<AtomicBool> = (0..streams.len()).map(|_| AtomicBool::new(false)).collect();
+        let finished: Vec<AtomicBool> =
+            (0..streams.len()).map(|_| AtomicBool::new(false)).collect();
+        let abort = AtomicBool::new(false);
+        type StreamChunk = Result<(usize, Vec<f32>), DecodeError>;
+        let (tx, rx) = mpsc::sync_channel::<StreamChunk>(128);
+        struct FinishedGuard<'a>(&'a AtomicBool);
+        impl Drop for FinishedGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        struct FifoGuard<'a> {
+            child: &'a mut std::process::Child,
+            abort: &'a AtomicBool,
+            opened: &'a [AtomicBool],
+            finished: &'a [AtomicBool],
+            paths: &'a [std::path::PathBuf],
+            rx: Option<mpsc::Receiver<StreamChunk>>,
+            reaped: bool,
+        }
+        impl FifoGuard<'_> {
+            fn wake_unopened(&self) {
+                for (slot, fifo) in self.paths.iter().enumerate() {
+                    if !self.opened[slot].load(Ordering::Acquire) {
+                        let _ = std::fs::OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .open(fifo);
+                    }
+                }
+            }
+        }
+        impl Drop for FifoGuard<'_> {
+            fn drop(&mut self) {
+                self.abort.store(true, Ordering::Release);
+                let _ = self.child.kill();
+                drop(self.rx.take());
+                while self.finished.iter().any(|f| !f.load(Ordering::Acquire)) {
+                    self.wake_unopened();
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                if !self.reaped {
+                    let _ = self.child.wait();
+                }
+            }
+        }
+        std::thread::scope(|scope| {
+            for (slot, (rate, channels, source)) in streams.into_iter().enumerate() {
+                let tx = tx.clone();
+                let fifo = &paths[slot];
+                let opened = &opened[slot];
+                let finished = &finished[slot];
+                let abort = &abort;
+                scope.spawn(move || {
+                    let _done = FinishedGuard(finished);
+                    let read = || -> Result<(), DecodeError> {
+                        if abort.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        let mut file = std::fs::File::open(fifo).map_err(DecodeError::Io)?;
+                        opened.store(true, Ordering::Release);
+                        if abort.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        let mut batch = Vec::with_capacity(8192);
+                        let mut mono = crate::mono::MonoPipe::new(
+                            rate,
+                            8000.0,
+                            channels,
+                            source.selected_channel(),
+                            source.mixes_channels(),
+                            |samples: &[f32]| {
+                                for sample in samples {
+                                    batch.push(*sample);
+                                    if batch.len() == 8192 {
+                                        tx.send(Ok((slot, std::mem::take(&mut batch)))).map_err(
+                                            |_| {
+                                                DecodeError::Incomplete(
+                                                    "fingerprint cancelled".into(),
+                                                )
+                                            },
+                                        )?;
+                                    }
+                                }
+                                Ok(())
+                            },
+                        )?;
+                        let mut chunk = vec![0u8; 65536];
+                        let mut leftover = Vec::new();
+                        let mut frames = Vec::<f32>::with_capacity(16_384);
+                        loop {
+                            if abort.load(Ordering::Acquire) {
+                                return Ok(());
+                            }
+                            let n = file.read(&mut chunk).map_err(DecodeError::Io)?;
+                            if n == 0 {
+                                break;
+                            }
+                            leftover.extend_from_slice(&chunk[..n]);
+                            let usable = complete_frame_bytes(leftover.len(), channels)?;
+                            frames.clear();
+                            frames.extend(
+                                leftover[..usable]
+                                    .as_chunks::<4>()
+                                    .0
+                                    .iter()
+                                    .map(|b| f32::from_le_bytes(*b)),
+                            );
+                            leftover.drain(..usable);
+                            if !frames.is_empty() {
+                                mono.push_interleaved(&frames)?;
+                            }
+                        }
+                        if !leftover.is_empty() {
+                            return Err(DecodeError::InvalidPcm);
+                        }
+                        mono.finish()?;
+                        if !batch.is_empty() {
+                            let _ = tx.send(Ok((slot, batch)));
+                        }
+                        Ok(())
+                    };
+                    if let Err(error) = read() {
+                        let _ = tx.send(Err(error));
+                    }
+                });
+            }
+            drop(tx);
+            let mut guard = FifoGuard {
+                child: &mut child,
+                abort: &abort,
+                opened: &opened,
+                finished: &finished,
+                paths: &paths,
+                rx: Some(rx),
+                reaped: false,
+            };
+            let mut failure = None;
+            let mut exited = false;
+            loop {
+                let message = guard
+                    .rx
+                    .as_ref()
+                    .expect("receiver live in loop")
+                    .recv_timeout(Duration::from_millis(10));
+                match message {
+                    Ok(Ok((slot, samples))) if failure.is_none() => {
+                        if let Err(error) = consume(slot, &samples) {
+                            failure = Some(error);
+                        }
+                    }
+                    Ok(Err(error)) if failure.is_none() => failure = Some(error),
+                    Ok(_) => {}
+                    Err(RecvTimeoutError::Timeout) => {
+                        if failure.is_none() {
+                            if let Err(error) = consume(0, &[]) {
+                                failure = Some(error);
+                            }
+                            exited |= guard.child.try_wait().ok().flatten().is_some();
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+                if failure.is_some() {
+                    guard.abort.store(true, Ordering::Release);
+                    let _ = guard.child.kill();
+                }
+                if failure.is_some() || exited {
+                    guard.wake_unopened();
+                }
+            }
+            let status = guard.child.wait().map_err(DecodeError::Io)?;
+            guard.reaped = true;
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            if !status.success() {
+                return Err(DecodeError::Incomplete(format!(
+                    "ffmpeg decode of {}",
+                    path.display()
+                )));
+            }
+            Ok(())
+        })
+    })())
+}
+
 /// Full-file fallback decode to 8 kHz mono (fingerprint path).
 pub fn decode_mono_8k(
     path: &Path,
@@ -927,6 +1236,7 @@ pub fn decode_window(
     }
     let actual_start = start.max(0.0);
     let mut samples = Vec::new();
+    let permit = WindowPermit::acquire();
     let mut pipe = AudioPipe::presented(
         path,
         stream_index,
@@ -951,6 +1261,7 @@ pub fn decode_window(
             path.display()
         )));
     }
+    drop(permit);
     mono.finish()?;
     Ok((pipe.actual_start(actual_start), samples))
 }
@@ -986,6 +1297,124 @@ pub(crate) fn click_at(samples: &[f32]) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn multi_stream_mxf_fingerprints_match_individual_decodes() {
+        use align_core::AudioAnalysisSource;
+        let (Some(ffmpeg), Some(_)) = (super::test_ffmpeg(), super::test_ffprobe()) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("two.mxf");
+        let status = crate::process::command(&ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x240:rate=25",
+            ])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000"])
+            .args(["-t", "1", "-map", "0:v", "-map", "1:a", "-map", "2:a"])
+            .args(["-c:v", "mpeg2video", "-c:a", "pcm_s16le"])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        assert!(status.success(), "could not generate MXF fixture");
+        let sources = [
+            AudioAnalysisSource::Stream {
+                index: 0,
+                channel: None,
+            },
+            AudioAnalysisSource::Stream {
+                index: 1,
+                channel: None,
+            },
+        ];
+        let mut actual = [Vec::new(), Vec::new()];
+        super::fingerprint_tracks(&clip, &sources, &mut |slot, samples| {
+            actual[slot].extend_from_slice(samples);
+            Ok(())
+        })
+        .expect("multi-stream path declined")
+        .unwrap();
+        for (slot, actual_samples) in actual.iter().enumerate() {
+            let mut expected = Vec::new();
+            super::decode_mono_8k(&clip, slot, 1, None, false, &mut |samples| {
+                expected.extend_from_slice(samples);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                actual_samples
+                    .iter()
+                    .map(|s| s.to_bits())
+                    .collect::<Vec<_>>(),
+                expected.iter().map(|s| s.to_bits()).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn panicking_consumer_in_multi_stream_fingerprint_unwinds_cleanly() {
+        use align_core::AudioAnalysisSource;
+        let (Some(ffmpeg), Some(_)) = (super::test_ffmpeg(), super::test_ffprobe()) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("panic.mxf");
+        let status = crate::process::command(&ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x240:rate=25",
+            ])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000"])
+            .args(["-t", "5", "-map", "0:v", "-map", "1:a", "-map", "2:a"])
+            .args(["-c:v", "mpeg2video", "-c:a", "pcm_s16le"])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        assert!(status.success(), "could not generate MXF fixture");
+        let sources = [
+            AudioAnalysisSource::Stream {
+                index: 0,
+                channel: None,
+            },
+            AudioAnalysisSource::Stream {
+                index: 1,
+                channel: None,
+            },
+        ];
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = super::fingerprint_tracks(&clip, &sources, &mut |_, samples| {
+                    if !samples.is_empty() {
+                        panic!("consumer boom");
+                    }
+                    Ok(())
+                });
+            }));
+            let _ = tx.send(outcome.is_err());
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(true),
+            "fingerprint_tracks hung on consumer panic"
+        );
+        handle.join().unwrap();
+    }
+
     /// AC-3 decodes 256 samples late, and MPEG-TS records it nowhere (MP4
     /// and MOV use an edit list, which FFmpeg applies). AVCHD audio must sit
     /// where AVFoundation places it: on its timeline, not 5.3 ms early.

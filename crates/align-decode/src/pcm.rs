@@ -24,6 +24,17 @@ const BLOCK_FRAMES: usize = 8_192;
 /// Native render callbacks take ownership of a block handed to the backend.
 type ConsumePlanes<'a, T> = dyn FnMut(&mut Vec<Vec<T>>) -> Result<(), DecodeError> + 'a;
 
+#[derive(Clone, Debug)]
+pub(crate) struct ValidatedPcmLayout {
+    pub sample_rate: f64,
+    pub channels: usize,
+    pub bits: u32,
+    pub float: bool,
+    pub big_endian: bool,
+    pub chunks: std::sync::Arc<[(u64, u64, u64)]>,
+    pub total: u64,
+}
+
 pub struct PcmTrack {
     file: File,
     pub sample_rate: f64,
@@ -32,7 +43,7 @@ pub struct PcmTrack {
     float: bool,
     big_endian: bool,
     /// (file offset, first frame, frame count) per chunk.
-    chunks: Vec<(u64, u64, u64)>,
+    chunks: std::sync::Arc<[(u64, u64, u64)]>,
     total: u64,
     complete: bool,
 }
@@ -103,24 +114,42 @@ pub(crate) fn fingerprint_tracks(
     })())
 }
 
+pub(crate) fn has_movie_pcm_stream(path: &std::path::Path, stream_index: usize) -> bool {
+    if !isobmff::is_candidate(path) {
+        return false;
+    }
+    let Some(movie) = isobmff::shared_movie(path) else {
+        return false;
+    };
+    let Some(track) = movie.audio().nth(stream_index) else {
+        return false;
+    };
+    track
+        .pcm_layout
+        .get_or_init(|| PcmTrack::validate_movie_track(track, &movie.media_ranges))
+        .is_some()
+}
+
 impl PcmTrack {
     /// `None` when the stream is not plain interleaved PCM in a WAVE,
     /// QuickTime or MP4 file (callers then use the general decoder).
     pub fn open(path: &Path, stream_index: usize) -> Option<Self> {
-        if let Some(wave) = Self::open_wave(path, false) {
-            return (stream_index == 0).then_some(wave);
+        if isobmff::is_candidate(path) {
+            let movie_track = (|| {
+                let mut file = File::open(path).ok()?;
+                let movie = isobmff::shared_movie_for_file(path, &mut file)?;
+                let track = movie
+                    .tracks
+                    .iter()
+                    .filter(|t| t.kind == TrackKind::Audio)
+                    .nth(stream_index)?;
+                Self::from_movie_track(file, track, &movie.media_ranges)
+            })();
+            if movie_track.is_some() {
+                return movie_track;
+            }
         }
-        if !isobmff::is_candidate(path) {
-            return None;
-        }
-        let mut file = File::open(path).ok()?;
-        let movie = isobmff::shared_movie_for_file(path, &mut file)?;
-        let track = movie
-            .tracks
-            .iter()
-            .filter(|t| t.kind == TrackKind::Audio)
-            .nth(stream_index)?;
-        Self::from_movie_track(file, track, &movie.media_ranges)
+        (stream_index == 0).then(|| Self::open_wave(path, false))?
     }
 
     fn from_movie_track(
@@ -128,6 +157,27 @@ impl PcmTrack {
         track: &isobmff::Track,
         ranges: &[std::ops::Range<u64>],
     ) -> Option<Self> {
+        let layout = track
+            .pcm_layout
+            .get_or_init(|| Self::validate_movie_track(track, ranges))
+            .clone()?;
+        Some(Self {
+            file,
+            sample_rate: layout.sample_rate,
+            channels: layout.channels,
+            bits: layout.bits,
+            float: layout.float,
+            big_endian: layout.big_endian,
+            chunks: layout.chunks,
+            total: layout.total,
+            complete: true,
+        })
+    }
+
+    pub(crate) fn validate_movie_track(
+        track: &isobmff::Track,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Option<ValidatedPcmLayout> {
         let audio = track.audio.as_ref()?;
         let (bits, float) = (audio.bit_depth?, audio.is_float?);
         if !matches!((bits, float), (16 | 24 | 32, false) | (32 | 64, true))
@@ -174,16 +224,14 @@ impl PcmTrack {
         {
             return None;
         }
-        Some(Self {
-            file,
+        Some(ValidatedPcmLayout {
             sample_rate: audio.sample_rate,
             channels: audio.channels,
             bits,
             float,
             big_endian: audio.big_endian,
-            chunks,
+            chunks: chunks.into(),
             total: frame,
-            complete: true,
         })
     }
 
@@ -342,7 +390,7 @@ impl PcmTrack {
                         bits,
                         float,
                         big_endian: false,
-                        chunks: vec![(body, 0, frames)],
+                        chunks: vec![(body, 0, frames)].into(),
                         total: frames,
                         complete: frames * block_align == declared,
                     });

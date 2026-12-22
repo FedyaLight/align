@@ -16,7 +16,7 @@ use crate::backend::{AudioStreamProbe, BackendKind, MediaBackend, ProbeReport};
 
 /// Extensions treated as video containers (audio + timing only, never
 /// pixels — see the audio-only invariant in `backend.rs`).
-pub const VIDEO_EXTENSIONS: &[&str] = &["mov", "mp4", "m4v", "mts", "mxf", "r3d"];
+pub const VIDEO_EXTENSIONS: &[&str] = &["mov", "mp4", "m4v", "mts", "m2ts", "mxf", "r3d"];
 
 pub fn is_video_container(path: &Path) -> bool {
     path.extension()
@@ -155,7 +155,9 @@ impl MediaBackend for PortableBackend {
         // Keep the same probe priority and opening-window length as the
         // ordinary portable route. This path owns its already opened PCM
         // reader and cannot launch FFmpeg if validation declines.
-        let mut wave = crate::pcm::PcmTrack::inspection_wave(path)?;
+        let Some(mut wave) = crate::pcm::PcmTrack::inspection_wave(path) else {
+            return crate::isobmff::local_iso_inspection(path, false);
+        };
         let report = match crate::sym::inspect(path) {
             Ok(probe) if probe.duration_seconds.is_some() => ProbeReport {
                 duration_seconds: probe.duration_seconds?,
@@ -204,7 +206,14 @@ impl MediaBackend for PortableBackend {
         sources: &[AudioAnalysisSource],
         consume: crate::backend::TrackConsumer<'_>,
     ) -> Option<Result<(), DecodeError>> {
-        crate::pcm::fingerprint_tracks(path, sources, consume)
+        crate::pcm::fingerprint_tracks(path, sources, &mut *consume).or_else(|| {
+            (!crate::isobmff::is_candidate(path)
+                && sources
+                    .iter()
+                    .all(|s| crate::sym::AudioReader::validated(path, s.stream_index()).is_err()))
+            .then(|| crate::ff::fingerprint_tracks(path, sources, consume))
+            .flatten()
+        })
     }
 
     fn decode_mono_8k(
