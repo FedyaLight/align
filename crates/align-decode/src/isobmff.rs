@@ -171,6 +171,7 @@ pub struct Track {
     pub sample_entry: Vec<u8>,
     /// All chunks use a single local description and an unmodified timeline.
     pub(crate) linear_pcm_layout: bool,
+    pub(crate) pcm_layout: std::sync::OnceLock<Option<crate::pcm::ValidatedPcmLayout>>,
     pub timescale: u32,
     pub media_duration: u64,
     /// Presented duration from the edit list, in the movie timescale.
@@ -371,6 +372,11 @@ impl Movie {
                         + t.composition_offsets.capacity() * size_of::<(u32, i32)>()
                         + t.chunk_runs.capacity() * size_of::<ChunkRun>()
                         + t.chunk_offsets.capacity() * size_of::<u64>()
+                        + if t.audio.as_ref().is_some_and(|a| a.is_float.is_some()) {
+                            t.chunk_offsets.len() * size_of::<(u64, u64, u64)>()
+                        } else {
+                            0
+                        }
                         + match &t.sample_sizes {
                             SampleSizes::Constant { .. } => 0,
                             SampleSizes::Table(v) => v.capacity() * size_of::<u32>(),
@@ -625,6 +631,67 @@ pub(crate) fn has_sbr_audio(path: &Path) -> bool {
                 .enumerate()
                 .any(|(i, t)| t.needs_sbr_decoder(path, i))
         })
+}
+
+pub(crate) fn local_iso_inspection<'a>(
+    path: &'a std::path::Path,
+    strict_video_table: bool,
+) -> Option<crate::backend::Inspection<'a>> {
+    if !is_candidate(path) {
+        return None;
+    }
+    let movie = shared_movie(path)?;
+    if movie.audio().any(|t| t.sbr_from_header() != Some(false)) {
+        return None;
+    }
+    if strict_video_table
+        && let Some(t) = movie.video()
+        && !(t.linear_pcm_layout
+            && t.composition_offsets.is_empty()
+            && !movie.media_ranges.is_empty()
+            && t.timescale != 0
+            && (2..=4_000_000).contains(&t.sample_sizes.count())
+            && t.sample_count() == t.sample_sizes.count() as u64
+            && t.time_to_sample
+                .iter()
+                .try_fold(0u64, |acc, &(count, delta)| {
+                    (count > 0 && delta > 0)
+                        .then(|| acc.checked_add(u64::from(count) * u64::from(delta)))
+                        .flatten()
+                })
+                == Some(t.media_duration))
+    {
+        return None;
+    }
+    let report = movie.probe()?;
+    if report.has_video
+        && report
+            .video
+            .as_ref()
+            .is_none_or(|v| v.mode == align_core::VideoFrameRateMode::Unknown)
+    {
+        return None;
+    }
+    if report
+        .video
+        .as_ref()
+        .and_then(|v| v.source_timecode.as_ref())
+        .is_none()
+        && !(0..report.audio_streams.len()).all(|i| {
+            crate::pcm::has_movie_pcm_stream(path, i)
+                || crate::sym::AudioReader::validated(path, i).is_ok()
+        })
+    {
+        return None;
+    }
+    Some(crate::backend::Inspection {
+        report,
+        opening_audio: Box::new(move |index, consume| {
+            let reader = crate::sym::AudioReader::validated(path, index)?;
+            let limit = (3.0 * reader.rate()).ceil() as u64 + 64;
+            reader.decode_native(0.0, Some(limit), consume).map(|_| ())
+        }),
+    })
 }
 
 /// Header probe for the portable backend; `None` means "ask FFmpeg".
@@ -1128,6 +1195,7 @@ fn parse_trak(trak: &[u8], movie_timescale: u32) -> Option<Track> {
         codec: entry.kind,
         sample_entry: entry.raw.to_vec(),
         linear_pcm_layout,
+        pcm_layout: std::sync::OnceLock::new(),
         timescale,
         media_duration,
         width,
