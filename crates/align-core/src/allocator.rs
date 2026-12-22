@@ -214,18 +214,41 @@ fn pack(requests: &[TimelineTrackRequest]) -> HashMap<String, usize> {
             .then_with(|| a.local_lane.cmp(&b.local_lane))
     });
     let mut global_intervals: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut global_max_ends: Vec<f64> = Vec::new();
     let mut global_for_local: HashMap<&str, Vec<usize>> = HashMap::new();
     for source_lane in &source_lanes {
         let lane = global_intervals
             .iter()
-            .position(|occupied| intervals_fit(occupied, &source_lane.intervals))
+            .enumerate()
+            .position(|(lane, occupied)| {
+                occupied.is_empty()
+                    || global_max_ends[lane] <= source_lane.intervals[0].0 + SHARED_TOLERANCE
+                    || intervals_fit(occupied, &source_lane.intervals)
+            })
             .unwrap_or_else(|| {
                 global_intervals.push(Vec::new());
+                global_max_ends.push(f64::NEG_INFINITY);
                 global_intervals.len() - 1
             });
+        let ordered = global_intervals[lane].last().is_none_or(|last| {
+            let first = source_lane.intervals[0];
+            last.0
+                .total_cmp(&first.0)
+                .then_with(|| last.1.total_cmp(&first.1))
+                .is_le()
+        });
         global_intervals[lane].extend_from_slice(&source_lane.intervals);
-        global_intervals[lane]
-            .sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        for &(_, end) in &source_lane.intervals {
+            global_max_ends[lane] = if end.is_nan() || global_max_ends[lane].is_nan() {
+                f64::NAN
+            } else {
+                global_max_ends[lane].max(end)
+            };
+        }
+        if !ordered {
+            global_intervals[lane]
+                .sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        }
         let entry = global_for_local.entry(source_lane.source).or_default();
         while entry.len() <= source_lane.local_lane {
             entry.push(0);
@@ -248,6 +271,9 @@ fn pack(requests: &[TimelineTrackRequest]) -> HashMap<String, usize> {
 // Both lists are sorted by start. Advance the interval that finishes before
 // the other begins.
 fn intervals_fit(left: &[(f64, f64)], right: &[(f64, f64)]) -> bool {
+    if left.is_empty() || right.is_empty() {
+        return true;
+    }
     let (mut i, mut j) = (0, 0);
     while i < left.len() && j < right.len() {
         if left[i].1 <= right[j].0 + SHARED_TOLERANCE {
@@ -351,6 +377,17 @@ mod tests {
         ]);
         assert_ne!(lanes["later"], lanes["collision"]);
         assert_eq!(lanes["gap"], lanes["collision"]);
+    }
+
+    #[test]
+    fn nested_intervals_do_not_hide_an_earlier_long_clip() {
+        let lanes = allocate(&[
+            req("long", "a", 0.0, 100.0),
+            req("short", "a", 99.999_999_5, 0.0),
+            req("collision", "b", 50.0, 1.0),
+        ]);
+        assert_eq!(lanes["long"], lanes["short"]);
+        assert_ne!(lanes["long"], lanes["collision"]);
     }
 
     #[test]
