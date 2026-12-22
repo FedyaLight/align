@@ -2,33 +2,111 @@ use super::{
     AudioAnalysisSource, ClipId, FINE_SAMPLE_RATE, MatchEvidence, MatchPolicy, Pair,
     PairAlignmentPoint, PairwiseMatch, WindowProvider, fit,
 };
+use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+
+type FluxPlans = (Arc<dyn RealToComplex<f64>>, Arc<dyn ComplexToReal<f64>>);
+
+fn flux_plans(len: usize) -> FluxPlans {
+    fn plan(len: usize) -> FluxPlans {
+        let mut planner = RealFftPlanner::<f64>::new();
+        (planner.plan_fft_forward(len), planner.plan_fft_inverse(len))
+    }
+    static PLANS: OnceLock<FluxPlans> = OnceLock::new();
+    if len == 2048 {
+        PLANS.get_or_init(|| plan(2048)).clone()
+    } else {
+        plan(len)
+    }
+}
+
+fn fft_dot_products(query: &[u8], reference: &[u8]) -> Vec<f64> {
+    let m = query.len();
+    let positions = reference.len() - m + 1;
+    let fft_len = (m * 4).next_power_of_two().max(2048);
+    let step = fft_len - m + 1;
+    let (forward, inverse) = flux_plans(fft_len);
+    let mut query_buf = forward.make_input_vec();
+    for (dst, &value) in query_buf.iter_mut().zip(query.iter().rev()) {
+        *dst = f64::from(value);
+    }
+    let mut query_spec = forward.make_output_vec();
+    forward.process(&mut query_buf, &mut query_spec).unwrap();
+    let mut chunk = forward.make_input_vec();
+    let mut spectrum = forward.make_output_vec();
+    let mut output = inverse.make_output_vec();
+    let mut scratch = forward.make_scratch_vec();
+    let mut inv_scratch = inverse.make_scratch_vec();
+    let mut dots = Vec::with_capacity(positions);
+    for start in (0..positions).step_by(step) {
+        chunk.fill(0.);
+        let end = start.saturating_add(fft_len).min(reference.len());
+        for (dst, &value) in chunk.iter_mut().zip(&reference[start..end]) {
+            *dst = f64::from(value);
+        }
+        forward
+            .process_with_scratch(&mut chunk, &mut spectrum, &mut scratch)
+            .unwrap();
+        for (value, &q) in spectrum.iter_mut().zip(&query_spec) {
+            *value *= q;
+        }
+        inverse
+            .process_with_scratch(&mut spectrum, &mut output, &mut inv_scratch)
+            .unwrap();
+        dots.extend(
+            output[m - 1..m - 1 + step.min(positions - start)]
+                .iter()
+                .map(|value| (value / fft_len as f64).round()),
+        );
+    }
+    dots
+}
 
 // Search for a whole short take in a longer recording. Exclude the first hop
 // (the extractor starts with an empty previous spectrum). Pearson correlation
 // removes differences in flux level between microphones.
 fn unique_flux_peak(query: &[u8], reference: &[u8]) -> Option<f64> {
     let query = query.get(1..)?;
+    if query.is_empty() || reference.len() < query.len() {
+        return None;
+    }
+    let m = query.len();
+    let positions = reference.len() - m + 1;
     let n = query.len() as f64;
     let sum = query.iter().map(|&v| f64::from(v)).sum::<f64>();
     let energy = query.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() - sum * sum / n;
     if energy < 100. {
         return None;
     }
-    let mut scores = Vec::with_capacity(reference.len() - query.len() + 1);
+    let mut prefix_y = Vec::with_capacity(reference.len() + 1);
+    let mut prefix_yy = Vec::with_capacity(reference.len() + 1);
+    prefix_y.push(0u64);
+    prefix_yy.push(0u64);
+    for &value in reference {
+        let value = u64::from(value);
+        prefix_y.push(prefix_y.last().unwrap() + value);
+        prefix_yy.push(prefix_yy.last().unwrap() + value * value);
+    }
+    let dots = (m.saturating_mul(positions) > 32_768).then(|| fft_dot_products(query, reference));
+    let mut scores = Vec::with_capacity(positions);
     let mut best = (0, 0.);
-    for (i, window) in reference.windows(query.len()).enumerate() {
-        let (mut ys, mut yy, mut xy) = (0u32, 0u32, 0u32);
-        for (&a, &b) in query.iter().zip(window) {
-            let b = u32::from(b);
-            ys += b;
-            yy += b * b;
-            xy += u32::from(a) * b;
-        }
-        let ys = f64::from(ys);
-        let variance = f64::from(yy) - ys * ys / n;
+    for i in 0..positions {
+        let ys = (prefix_y[i + m] - prefix_y[i]) as f64;
+        let yy = (prefix_yy[i + m] - prefix_yy[i]) as f64;
+        let xy = dots.as_ref().map_or_else(
+            || {
+                query
+                    .iter()
+                    .zip(&reference[i..i + m])
+                    .map(|(&a, &b)| u32::from(a) * u32::from(b))
+                    .sum::<u32>() as f64
+            },
+            |dots| dots[i],
+        );
+        let variance = yy - ys * ys / n;
         let score = if variance > 100. {
-            (f64::from(xy) - sum * ys / n) / (energy * variance).sqrt()
+            (xy - sum * ys / n) / (energy * variance).sqrt()
         } else {
             0.
         };
@@ -74,9 +152,13 @@ pub fn recover_short_takes(
             {
                 continue;
             }
-            let cost = query
-                .len()
-                .saturating_mul(reference.len() - query.len() + 2);
+            let span_positions = reference.len() - query.len() + 2;
+            let direct_cost = query.len().saturating_mul(span_positions);
+            let cost = if direct_cost <= 32_768 {
+                direct_cost
+            } else {
+                span_positions.saturating_mul(24)
+            };
             if cost > budget {
                 continue;
             }
@@ -150,4 +232,77 @@ pub fn recover_short_takes(
         }
     }
     recovered
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bytes(len: usize, mut state: u64) -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (state >> 32) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fft_matches_scalar_dots_and_rejects_near_ties_across_chunks() {
+        let query = bytes(185, 17);
+        let mut reference = bytes(7000, 91);
+        reference[3900..4085].copy_from_slice(&query);
+        let dots = fft_dot_products(&query[1..], &reference);
+        for (i, &dot) in dots.iter().enumerate() {
+            let scalar: u32 = query[1..]
+                .iter()
+                .zip(&reference[i..i + 184])
+                .map(|(&a, &b)| u32::from(a) * u32::from(b))
+                .sum();
+            assert_eq!(dot, f64::from(scalar), "lag {i}");
+        }
+        assert_eq!(unique_flux_peak(&query, &reference), Some(3900. * 0.064));
+        reference[100..285].copy_from_slice(&query);
+        reference[100] ^= 1;
+        assert_eq!(unique_flux_peak(&query, &reference), None);
+    }
+
+    #[test]
+    fn rescues_short_take_near_long_reference_tail() {
+        struct Mock;
+        impl WindowProvider for Mock {
+            fn window(
+                &self,
+                _: &ClipId,
+                start: f64,
+                _: f64,
+                _: AudioAnalysisSource,
+            ) -> Option<super::super::AudioWindow> {
+                let samples = bytes(16_384, 77)
+                    .into_iter()
+                    .map(|v| f32::from(v) - 128.)
+                    .collect();
+                Some(super::super::AudioWindow {
+                    start,
+                    sample_rate: FINE_SAMPLE_RATE,
+                    samples,
+                })
+            }
+        }
+        let query = bytes(185, 23);
+        let mut reference = bytes(300_000, 97);
+        let start = 299_700;
+        reference[start..start + query.len()].copy_from_slice(&query);
+        let matches = recover_short_takes(
+            &[(ClipId::new("q"), query), (ClipId::new("r"), reference)],
+            &[],
+            &[],
+            &MatchPolicy::default(),
+            &HashMap::new(),
+            &Mock,
+            &std::sync::atomic::AtomicBool::new(false),
+        );
+        assert_eq!(matches.len(), 1);
+        assert!((matches[0].offset - start as f64 * 0.064).abs() < 0.002);
+    }
 }

@@ -107,6 +107,9 @@ pub fn refine_forest(
         }
     }
     let total = usable.len();
+    if total == 0 {
+        return Vec::new();
+    }
     let workers = crate::parallel::worker_limit(provider.worker_cap().min(8)).min(total);
     // Limit speculative reads before earlier decisions can prune weak cycles.
     let lookahead = (workers * 2).min(8);
@@ -114,76 +117,128 @@ pub fn refine_forest(
     let mut components = FineDisjointSet::new(&clips);
     let mut accepted = Vec::new();
     use std::sync::{Mutex, mpsc};
-    let (send, receive) = mpsc::channel::<(&PairwiseMatch, mpsc::Sender<Option<PairwiseMatch>>)>();
-    let receive = Mutex::new(receive);
+    let max_in_flight = (workers * 2).max(lookahead);
+    let (work_tx, work_rx) = mpsc::channel::<(usize, &PairwiseMatch)>();
+    let mut work_tx = Some(work_tx);
+    let work_rx = Mutex::new(work_rx);
+    let (done_tx, done_rx) = mpsc::channel::<(usize, std::thread::Result<Option<PairwiseMatch>>)>();
     std::thread::scope(|scope| {
-        let send = send;
         for _ in 0..workers {
-            let receive = &receive;
+            let receive = &work_rx;
+            let done = done_tx.clone();
             // Workers share a queue but release its lock before decoding.
             scope.spawn(move || {
                 loop {
-                    let job = receive.lock().unwrap().recv();
-                    let Ok((candidate, reply)) = job else { break };
-                    let result = if cancel.load(Ordering::Relaxed) {
-                        None
-                    } else {
-                        refine(
-                            candidate,
-                            match_policy.minimum_confidence(&candidate.left, &candidate.right),
-                            durations,
-                            sources,
-                            provider,
-                        )
-                    };
-                    let _ = reply.send(result);
+                    let job = receive
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .recv();
+                    let Ok((index, candidate)) = job else { break };
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if cancel.load(Ordering::Relaxed) {
+                            None
+                        } else {
+                            refine(
+                                candidate,
+                                match_policy.minimum_confidence(&candidate.left, &candidate.right),
+                                durations,
+                                sources,
+                                provider,
+                            )
+                        }
+                    }));
+                    let panicked = outcome.is_err();
+                    let _ = done.send((index, outcome));
+                    if panicked {
+                        break;
+                    }
                 }
             });
         }
+        drop(done_tx);
         let mut next = 0;
-        let mut pending = std::collections::VecDeque::new();
-        for (index, &candidate) in usable.iter().enumerate() {
-            while next < total && pending.len() < lookahead {
+        let mut commit_cursor = 0;
+        let mut in_flight = 0;
+        let mut ready: Vec<Option<Option<PairwiseMatch>>> = vec![None; total];
+        while commit_cursor < total {
+            while next < total && in_flight < max_in_flight {
                 let job = usable[next];
+                if job.confidence < WEAK_CYCLE_CONFIDENCE && next - commit_cursor >= lookahead {
+                    break;
+                }
                 let skip = cancel.load(Ordering::Relaxed)
                     || (job.confidence < WEAK_CYCLE_CONFIDENCE
                         && components.connected(&job.left, &job.right));
-                pending.push_back(if skip {
-                    None
+                if skip {
+                    ready[next] = Some(None);
                 } else {
-                    let (reply, result) = mpsc::channel();
-                    send.send((job, reply)).unwrap();
-                    Some(result)
-                });
+                    if let Some(tx) = &work_tx {
+                        tx.send((next, job)).unwrap();
+                    }
+                    in_flight += 1;
+                }
                 next += 1;
             }
-            let result = pending.pop_front().unwrap().and_then(|r| r.recv().unwrap());
-            let mut stage = RefineStage::Rejected;
-            let mut refined = None;
-            if let Some(result) = result {
-                let connected = components.connected(&candidate.left, &candidate.right);
-                if !connected || candidate.confidence >= WEAK_CYCLE_CONFIDENCE {
-                    if !connected {
-                        components.union(&candidate.left, &candidate.right);
+            while commit_cursor < total {
+                let Some(result) = ready[commit_cursor].take() else {
+                    break;
+                };
+                let candidate = usable[commit_cursor];
+                let mut stage = RefineStage::Rejected;
+                let mut refined = None;
+                if let Some(result) = result {
+                    let connected = components.connected(&candidate.left, &candidate.right);
+                    if !connected || candidate.confidence >= WEAK_CYCLE_CONFIDENCE {
+                        if !connected {
+                            components.union(&candidate.left, &candidate.right);
+                        }
+                        if progress.is_some() {
+                            refined = Some(result.clone());
+                        }
+                        accepted.push(result);
+                        stage = RefineStage::Refined;
                     }
-                    if progress.is_some() {
-                        refined = Some(result.clone());
+                }
+                if let Some(report) = progress {
+                    report(RefineEvent {
+                        completed: commit_cursor + 1,
+                        total,
+                        left: candidate.left.clone(),
+                        right: candidate.right.clone(),
+                        stage,
+                        refined,
+                    });
+                }
+                commit_cursor += 1;
+            }
+            if commit_cursor < total {
+                if commit_cursor == next {
+                    continue;
+                }
+                // The cursor is always dispatched before the lookahead gate.
+                assert!(in_flight > 0);
+                let (index, outcome) = done_rx.recv().unwrap();
+                in_flight -= 1;
+                match outcome {
+                    Ok(result) => ready[index] = Some(result),
+                    Err(payload) => {
+                        drop(work_tx.take());
+                        std::panic::resume_unwind(payload);
                     }
-                    accepted.push(result);
-                    stage = RefineStage::Refined;
+                }
+                while let Ok((index, outcome)) = done_rx.try_recv() {
+                    in_flight -= 1;
+                    match outcome {
+                        Ok(result) => ready[index] = Some(result),
+                        Err(payload) => {
+                            drop(work_tx.take());
+                            std::panic::resume_unwind(payload);
+                        }
+                    }
                 }
             }
-            if let Some(report) = progress {
-                report(RefineEvent {
-                    completed: index + 1,
-                    total,
-                    left: candidate.left.clone(),
-                    right: candidate.right.clone(),
-                    stage,
-                    refined,
-                });
-            }
         }
+        drop(work_tx.take());
     });
     accepted
 }
@@ -696,6 +751,92 @@ mod tests {
         }
     }
 
+    #[test]
+    fn forest_keeps_workers_busy_and_commits_in_order() {
+        use std::sync::{Condvar, Mutex};
+        use std::time::Duration;
+        if crate::parallel::worker_limit(2) < 2 {
+            return;
+        }
+        struct Blocking {
+            reached: Mutex<bool>,
+            wake: Condvar,
+        }
+        impl WindowProvider for Blocking {
+            fn worker_cap(&self) -> usize {
+                2
+            }
+            fn window(
+                &self,
+                clip: &ClipId,
+                start: f64,
+                _: f64,
+                _: AudioAnalysisSource,
+            ) -> Option<AudioWindow> {
+                if *clip == id("a0") {
+                    let reached = self.reached.lock().unwrap();
+                    let (reached, _) = self
+                        .wake
+                        .wait_timeout_while(reached, Duration::from_secs(5), |reached| !*reached)
+                        .unwrap();
+                    assert!(*reached, "later work was starved");
+                } else if *clip == id("a4") {
+                    *self.reached.lock().unwrap() = true;
+                    self.wake.notify_one();
+                }
+                Some(AudioWindow {
+                    start,
+                    sample_rate: FINE_SAMPLE_RATE,
+                    samples: noise(16_384, 42),
+                })
+            }
+        }
+        let provider = Blocking {
+            reached: Mutex::new(false),
+            wake: Condvar::new(),
+        };
+        let candidates: Vec<_> = (0..5)
+            .map(|i| {
+                let mut candidate = coarse(&format!("a{i}"), &format!("b{i}"), 0., 0.9);
+                candidate.covered_seconds = 10.;
+                candidate.left_end_seconds = 10.;
+                candidate
+            })
+            .collect();
+        let durations = candidates
+            .iter()
+            .flat_map(|m| [(m.left.clone(), 20.), (m.right.clone(), 20.)])
+            .collect();
+        let events = Mutex::new(Vec::new());
+        let report = |event: RefineEvent| events.lock().unwrap().push(event);
+        let accepted = refine_forest(
+            &durations,
+            &candidates,
+            &MatchPolicy::default(),
+            &HashMap::new(),
+            &provider,
+            &std::sync::atomic::AtomicBool::new(false),
+            Some(&report),
+        );
+        assert_eq!(
+            accepted.iter().map(|m| &m.left).collect::<Vec<_>>(),
+            candidates.iter().map(|m| &m.left).collect::<Vec<_>>()
+        );
+        let events = events.into_inner().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .map(|e| (&e.left, e.completed))
+                .collect::<Vec<_>>(),
+            candidates
+                .iter()
+                .enumerate()
+                .map(|(i, m)| (&m.left, i + 1))
+                .collect::<Vec<_>>()
+        );
+        assert!(events.iter().all(|e| e.stage == RefineStage::Refined));
+    }
+
     /// A delayed 130 s at 16 kHz; B lags A by 800 samples (50 ms).
     fn delayed_pair() -> (SynthProvider, HashMap<ClipId, f64>) {
         let sr = FINE_SAMPLE_RATE as usize;
@@ -1159,6 +1300,58 @@ mod tests {
             unrelated.is_empty(),
             "landmark line cannot substitute for matching waveform: {unrelated:?}"
         );
+    }
+
+    #[test]
+    fn panicking_provider_propagates_without_hanging() {
+        struct PanicProvider;
+        impl WindowProvider for PanicProvider {
+            fn worker_cap(&self) -> usize {
+                4
+            }
+            fn window(
+                &self,
+                clip: &ClipId,
+                _start: f64,
+                _duration: f64,
+                _source: AudioAnalysisSource,
+            ) -> Option<AudioWindow> {
+                if clip.0 == "a" {
+                    panic!("provider boom");
+                }
+                None
+            }
+        }
+        let durations = [
+            (id("a"), 130.0),
+            (id("b"), 130.0),
+            (id("c"), 130.0),
+            (id("d"), 130.0),
+        ]
+        .into_iter()
+        .collect();
+        let candidates = vec![coarse("a", "b", 0.0, 0.9), coarse("c", "d", 0.0, 0.9)];
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                refine_forest(
+                    &durations,
+                    &candidates,
+                    &MatchPolicy::default(),
+                    &HashMap::new(),
+                    &PanicProvider,
+                    &std::sync::atomic::AtomicBool::new(false),
+                    None,
+                )
+            }));
+            let _ = tx.send(outcome.is_err());
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(true),
+            "refine_forest hung or swallowed worker panic"
+        );
+        handle.join().unwrap();
     }
 
     #[test]
