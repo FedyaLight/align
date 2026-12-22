@@ -24,7 +24,7 @@ mod ridge;
 
 use std::collections::{HashMap, HashSet};
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::fingerprint::{Fingerprint, HOP_SIZE, SAMPLE_RATE};
 use crate::model::{Clip, ClipId, MatchEvidence, SyncConstraint, TemporalPolicy};
@@ -228,6 +228,28 @@ pub fn match_fingerprints(
     }
     records.sort_unstable_by_key(|record| record.hash);
 
+    let mut rejected_pairs = FxHashSet::default();
+    if !constraints.is_empty() {
+        let clip_index: FxHashMap<&str, u32> = clip_ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (id.0.as_str(), index as u32))
+            .collect();
+        for constraint in constraints {
+            if let Some((left, right)) = constraint.rejected_pair_ids()
+                && let (Some(&u), Some(&v)) = (
+                    clip_index.get(left.0.as_str()),
+                    clip_index.get(right.0.as_str()),
+                )
+            {
+                rejected_pairs.insert(PairKey {
+                    left: u.min(v),
+                    right: u.max(v),
+                });
+            }
+        }
+    }
+
     let max_group_size = 48.max((clip_ids.len() as f64 * 2.2) as usize);
     let groups: Vec<(usize, usize)> = {
         let mut out = Vec::new();
@@ -251,6 +273,9 @@ pub fn match_fingerprints(
     let mut votes: FxHashMap<PairKey, FxHashMap<i64, usize>> = FxHashMap::default();
     for &(start, end) in &groups {
         for_each_clip_pair(&records[start..end], |key, left, right| {
+            if !rejected_pairs.is_empty() && rejected_pairs.contains(&key) {
+                return;
+            }
             let histogram = votes.entry(key).or_default();
             for l in left {
                 for r in right {
@@ -267,41 +292,64 @@ pub fn match_fingerprints(
     let mut winning: FxHashMap<PairKey, (i64, usize, usize)> = FxHashMap::default();
     let mut drifting = FxHashMap::default();
     for (pair, histogram) in &votes {
+        if histogram.values().all(|&v| v < policy::VOTE_THRESHOLD) {
+            continue;
+        }
         let left_id = &clip_ids[pair.left as usize];
         let right_id = &clip_ids[pair.right as usize];
         if SyncConstraint::rejects_pair(constraints, left_id, right_id) {
             continue;
         }
-        let mut ranked: Vec<(i64, usize)> = histogram
-            .iter()
-            .filter(|(bucket, _)| {
-                !SyncConstraint::rejects_alignment(
-                    constraints,
-                    left_id,
-                    right_id,
-                    bucket_offset(**bucket),
-                )
-            })
-            .map(|(b, v)| (*b, *v))
-            .collect();
-        let Some(mut selected) = ranked
-            .iter()
-            .copied()
-            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
-        else {
-            continue;
+        let mut ranked: Vec<(i64, usize)> = Vec::new();
+        let (mut selected, mut runner_up) = if constraints.is_empty() {
+            let selected = histogram
+                .iter()
+                .map(|(&b, &v)| (b, v))
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                .expect("histogram has a qualifying vote");
+            let runner_up = histogram
+                .iter()
+                .filter(|(b, _)| (**b - selected.0).abs() > 2)
+                .map(|(_, v)| *v)
+                .max()
+                .unwrap_or(0);
+            (selected, runner_up)
+        } else {
+            ranked = histogram
+                .iter()
+                .filter(|(bucket, _)| {
+                    !SyncConstraint::rejects_alignment(
+                        constraints,
+                        left_id,
+                        right_id,
+                        bucket_offset(**bucket),
+                    )
+                })
+                .map(|(b, v)| (*b, *v))
+                .collect();
+            let Some(selected) = ranked
+                .iter()
+                .copied()
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+            else {
+                continue;
+            };
+            let runner_up = ranked
+                .iter()
+                .filter(|(b, _)| (*b - selected.0).abs() > 2)
+                .map(|(_, v)| *v)
+                .max()
+                .unwrap_or(0);
+            (selected, runner_up)
         };
         if selected.1 < policy::VOTE_THRESHOLD {
             continue;
         }
-        let mut runner_up = ranked
-            .iter()
-            .filter(|(b, _)| (*b - selected.0).abs() > 2)
-            .map(|(_, v)| *v)
-            .max()
-            .unwrap_or(0);
         let margin = selected.1 as f64 / runner_up.max(1) as f64;
         if runner_up >= policy::REPEATED_TAKE_VOTES && margin < policy::REPEATED_TAKE_MARGIN {
+            if constraints.is_empty() {
+                ranked = histogram.iter().map(|(&b, &v)| (b, v)).collect();
+            }
             // Preserve the original tie order for metadata disambiguation.
             ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             let hinted = timing_hints
@@ -331,6 +379,9 @@ pub fn match_fingerprints(
     let mut anchors: FxHashMap<PairKey, FxHashMap<i64, Anchor>> = FxHashMap::default();
     for &(start, end) in &groups {
         for_each_clip_pair(&records[start..end], |key, left, right| {
+            if !rejected_pairs.is_empty() && rejected_pairs.contains(&key) {
+                return;
+            }
             if let Some(candidate) = drifting.get_mut(&key) {
                 candidate.observe(left, right);
             }

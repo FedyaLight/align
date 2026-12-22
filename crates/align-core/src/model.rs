@@ -914,6 +914,10 @@ pub struct SyncConstraint {
 }
 
 impl SyncConstraint {
+    pub(crate) fn rejected_pair_ids(&self) -> Option<(&ClipId, &ClipId)> {
+        (self.kind == ConstraintKind::RejectedPair).then_some((&self.left, &self.right))
+    }
+
     pub fn relink_clip(&mut self, old: &ClipId, new: &ClipId) {
         if &self.left == old {
             self.left.clone_from(new);

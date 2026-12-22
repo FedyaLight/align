@@ -22,6 +22,14 @@ struct Payload {
     fingerprints: Vec<Fingerprint>,
 }
 
+#[derive(Serialize)]
+struct PayloadRef<'a> {
+    version: u32,
+    backend_tag: &'a str,
+    media_path: &'a Path,
+    fingerprints: &'a [Fingerprint],
+}
+
 /// The fields bincode writes before a payload's fingerprints, so a cleanup
 /// that only needs the media path does not read or decode the rest.
 #[derive(Deserialize)]
@@ -537,16 +545,21 @@ impl FingerprintEntry<'_> {
         if !self.sample.is_current() || std::fs::create_dir_all(&self.cache.dir).is_err() {
             return;
         }
-        let payload = Payload {
+        let payload = PayloadRef {
             version: CACHE_VERSION,
-            backend_tag: self.cache.backend_tag.clone(),
-            media_path: self.sample.path.clone(),
-            fingerprints: fingerprints.to_vec(),
+            backend_tag: &self.cache.backend_tag,
+            media_path: &self.sample.path,
+            fingerprints,
         };
-        let Ok(bytes) = bincode::serialize(&payload) else {
-            return;
-        };
-        let _ = crate::staged::write(&self.path, &bytes);
+        let _ = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let staged = crate::staged::StagedFile::new(&self.path)?;
+            let file = std::fs::File::create(staged.path())?;
+            let mut writer = std::io::BufWriter::new(file);
+            bincode::serialize_into(&mut writer, &payload)?;
+            drop(writer.into_inner()?);
+            staged.commit()?;
+            Ok(())
+        })();
     }
 
     pub fn load_flux(&self, limit: usize) -> Option<Vec<u8>> {
@@ -701,6 +714,35 @@ fn normalized_path(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_payload_has_identical_wire_bytes() {
+        let owned = Payload {
+            version: CACHE_VERSION,
+            backend_tag: "portable1".into(),
+            media_path: PathBuf::from("media/clip.wav"),
+            fingerprints: vec![
+                Fingerprint { hash: 1, frame: 2 },
+                Fingerprint {
+                    hash: u64::MAX,
+                    frame: 42,
+                },
+            ],
+        };
+        let borrowed = PayloadRef {
+            version: owned.version,
+            backend_tag: &owned.backend_tag,
+            media_path: &owned.media_path,
+            fingerprints: &owned.fingerprints,
+        };
+        let bytes = bincode::serialize(&borrowed).unwrap();
+        assert_eq!(bytes, bincode::serialize(&owned).unwrap());
+        let decoded: Payload = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(decoded.version, owned.version);
+        assert_eq!(decoded.backend_tag, owned.backend_tag);
+        assert_eq!(decoded.media_path, owned.media_path);
+        assert_eq!(decoded.fingerprints, owned.fingerprints);
+    }
 
     fn load(cache: &FingerprintCache, media: &Path, variant: &str) -> Option<Vec<Fingerprint>> {
         cache.entry(&MediaSample::read(media).ok()?, variant).load()

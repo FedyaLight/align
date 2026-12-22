@@ -17,6 +17,8 @@ const INLIER_SECONDS: f64 = 0.16;
 /// it is used, so the hasher never affects the outcome.
 pub(super) struct Candidate {
     buckets: FxHashSet<i64>,
+    min_bucket: i64,
+    max_bucket: i64,
     points: Option<FxHashMap<(u32, i64), Anchor>>,
 }
 
@@ -34,6 +36,8 @@ impl Candidate {
             return None;
         }
         Some(Self {
+            min_bucket: buckets[0],
+            max_bucket: *buckets.last().unwrap(),
             buckets: buckets.into_iter().collect(),
             points: Some(FxHashMap::default()),
         })
@@ -43,8 +47,23 @@ impl Candidate {
         let Some(points) = self.points.as_mut() else {
             return;
         };
+        let (mut lo, mut hi) = (0, 0);
         for l in left {
-            for r in right {
+            let low = (l.frame as i64)
+                .saturating_add(self.min_bucket.saturating_mul(BUCKET_WIDTH_FRAMES));
+            let high = (l.frame as i64).saturating_add(
+                self.max_bucket
+                    .saturating_add(1)
+                    .saturating_mul(BUCKET_WIDTH_FRAMES),
+            );
+            while lo < right.len() && (right[lo].frame as i64) < low {
+                lo += 1;
+            }
+            hi = hi.max(lo);
+            while hi < right.len() && (right[hi].frame as i64) < high {
+                hi += 1;
+            }
+            for r in &right[lo..hi] {
                 let bucket = (r.frame as i64 - l.frame as i64).div_euclid(BUCKET_WIDTH_FRAMES);
                 if !self.buckets.contains(&bucket) {
                     continue;
@@ -194,6 +213,50 @@ impl Candidate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observe_matches_exhaustive_pairs_with_sparse_buckets() {
+        let histogram: Vec<_> = [-7, -3, -2, -1, 0, 1, 2, 5]
+            .into_iter()
+            .map(|bucket| (bucket, 12))
+            .collect();
+        let mut candidate = Candidate::new(&histogram).unwrap();
+        let records = |frames: &[u32], clip| {
+            frames
+                .iter()
+                .map(|&frame| Record {
+                    hash: 0,
+                    clip,
+                    frame,
+                })
+                .collect::<Vec<_>>()
+        };
+        let left = records(&[0, 7, 40, 41, 80, 160, 200], 0);
+        let right = records(&[0, 1, 8, 25, 40, 55, 79, 80, 121, 159, 201, 250], 1);
+        let mut expected = FxHashMap::default();
+        for l in &left {
+            for r in &right {
+                let bucket = (r.frame as i64 - l.frame as i64).div_euclid(BUCKET_WIDTH_FRAMES);
+                if candidate.buckets.contains(&bucket) {
+                    expected.insert(
+                        (l.frame / ANCHOR_BUCKET_FRAMES as u32, bucket),
+                        (
+                            l.frame as f64 * SECONDS_PER_FRAME,
+                            r.frame as f64 * SECONDS_PER_FRAME,
+                        ),
+                    );
+                }
+            }
+        }
+        candidate.observe(&left, &right);
+        let actual: FxHashMap<_, _> = candidate
+            .points
+            .unwrap()
+            .into_iter()
+            .map(|(key, p)| (key, (p.left, p.right)))
+            .collect();
+        assert_eq!(actual, expected);
+    }
 
     #[test]
     fn optional_search_declines_when_point_budget_is_exhausted() {
