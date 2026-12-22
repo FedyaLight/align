@@ -116,9 +116,14 @@ fn audio_tracks(asset: &AVURLAsset) -> Result<Vec<Retained<AVAssetTrack>>, Decod
 /// `AVSampleCursor` duration/PTS walk feeding the shared classifier.
 /// Mirrors `VideoTimingInspector.inspect` (same thresholds, same early
 /// evidence rules). Returns `None` when the asset has no video track.
-fn video_probe(asset: &AVURLAsset, path: &Path) -> Result<Option<VideoProbe>, DecodeError> {
+fn video_probe(
+    asset: &AVURLAsset,
+    path: &Path,
+    cache: Option<&align_core::FingerprintCache>,
+) -> Result<Option<VideoProbe>, DecodeError> {
     use align_core::{VideoFrameRateMode, canonical_frame_duration};
 
+    let revision = align_core::cache::media_revision(path).ok();
     let mt_opt = unsafe { AVMediaTypeVideo };
     let Some(mt) = mt_opt.as_ref() else {
         return Ok(None);
@@ -140,7 +145,27 @@ fn video_probe(asset: &AVURLAsset, path: &Path) -> Result<Option<VideoProbe>, De
         let range = unsafe { track.timeRange() };
         match table_frame_rate_mode(path, track, range) {
             Some(mode) if cursor_frame_rate_mode_available(track, range) => mode,
-            _ => cursor_frame_rate_mode(track, range),
+            _ => {
+                let entry = cache.and_then(|c| {
+                    c.for_backend("apple-timing1")
+                        .video_timing_entry(path, "avsamplecursor-v1")
+                });
+                if let Some(timing) = entry.as_ref().and_then(|e| e.load()) {
+                    timing.mode
+                } else {
+                    let mode = cursor_frame_rate_mode(track, range);
+                    if revision.is_some()
+                        && revision == align_core::cache::media_revision(path).ok()
+                        && let Some(entry) = entry
+                    {
+                        entry.save(align_core::VideoTimingInspection {
+                            frame_duration,
+                            mode,
+                        });
+                    }
+                    mode
+                }
+            }
         }
     } else {
         VideoFrameRateMode::Unknown
@@ -450,6 +475,17 @@ fn reader_for_track(
 ) -> Result<(Reader, f64), DecodeError> {
     let (sample_rate, channels, _, _) = stream_format(track)?;
     let settings = pcm_settings(sample_rate, channels);
+    reader_with_settings(asset, track, sample_rate, channels, &settings, window)
+}
+
+fn reader_with_settings(
+    asset: &AVURLAsset,
+    track: &AVAssetTrack,
+    sample_rate: f64,
+    channels: usize,
+    settings: &NSDictionary<NSString, AnyObject>,
+    window: Option<(f64, f64)>,
+) -> Result<(Reader, f64), DecodeError> {
     // SAFETY: objects valid; reader creation copies settings.
     let reader = unsafe { AVAssetReader::assetReaderWithAsset_error(asset) }
         .map_err(|e| apple_error("AVAssetReader", Some(e)))?;
@@ -457,7 +493,7 @@ fn reader_for_track(
     let output = unsafe {
         AVAssetReaderTrackOutput::assetReaderTrackOutputWithTrack_outputSettings(
             track,
-            Some(&settings),
+            Some(settings),
         )
     };
     unsafe { output.setAlwaysCopiesSampleData(false) };
@@ -568,7 +604,19 @@ const WINDOW_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 /// Reserve before launching: even simultaneous timeouts can leave at most
 /// four live window readers. A late return (or panic) releases its slot.
 #[derive(Default)]
-struct WindowReaders(std::sync::Mutex<Vec<std::sync::Weak<WindowRead>>>);
+struct WindowReaders(std::sync::Arc<PoolInner>);
+
+#[derive(Default)]
+struct PoolInner {
+    state: std::sync::Mutex<PoolState>,
+    wake: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct PoolState {
+    active: Vec<std::sync::Arc<WindowRead>>,
+    idle: Vec<mpsc::Sender<WindowTask>>,
+}
 
 struct WindowRead {
     path: PathBuf,
@@ -579,37 +627,40 @@ static WINDOW_READERS: std::sync::LazyLock<WindowReaders> =
     std::sync::LazyLock::new(Default::default);
 const WINDOW_LIMIT: usize = 4;
 
-// A refine worker requests one window at a time. Reuse its native reader
-// thread for the next request, and close the channel when that caller exits.
-// After a timeout the caller drops its sender rather than queuing work behind
-// a stalled AVAssetReader. The global reservation still bounds late readers.
-type WindowTask = Box<dyn FnOnce() + Send>;
-thread_local! {
-    static WINDOW_WORKER: std::cell::RefCell<Option<mpsc::Sender<WindowTask>>> = const { std::cell::RefCell::new(None) };
+struct WindowTask {
+    guard: ReleaseGuard,
+    run: Box<dyn FnOnce() + Send>,
+    done: mpsc::Sender<()>,
 }
-fn submit_window(task: WindowTask) -> Option<()> {
-    WINDOW_WORKER.with_borrow_mut(|worker| {
-        let task = if let Some(sender) = worker {
-            match sender.send(task) {
-                Ok(()) => return Some(()),
-                Err(error) => error.0,
-            }
-        } else {
-            task
+
+struct ReleaseGuard {
+    read: Option<std::sync::Arc<WindowRead>>,
+    worker_tx: Option<mpsc::Sender<WindowTask>>,
+    pool: std::sync::Arc<PoolInner>,
+}
+
+impl Drop for ReleaseGuard {
+    fn drop(&mut self) {
+        use std::sync::{Arc, atomic::Ordering};
+        let Some(read) = self.read.take() else {
+            return;
         };
-        let (send, receive) = mpsc::channel::<WindowTask>();
-        std::thread::Builder::new()
-            .name("align-avfoundation-window".into())
-            .spawn(move || {
-                for task in receive {
-                    objc2::rc::autoreleasepool(|_| task());
-                }
-            })
-            .ok()?;
-        send.send(task).ok()?;
-        *worker = Some(send);
-        Some(())
-    })
+        let mut state = self
+            .pool
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let timed_out = read.timed_out.load(Ordering::Relaxed);
+        state.active.retain(|r| !Arc::ptr_eq(r, &read));
+        if !timed_out
+            && !std::thread::panicking()
+            && state.idle.len() < WINDOW_LIMIT
+            && let Some(sender) = self.worker_tx.take()
+        {
+            state.idle.push(sender);
+        }
+        self.pool.wake.notify_all();
+    }
 }
 
 impl WindowReaders {
@@ -619,40 +670,115 @@ impl WindowReaders {
         limit: std::time::Duration,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {
-        use std::sync::{Arc, atomic::Ordering, mpsc};
-        let read = {
-            let mut active = self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            active.retain(|read| read.strong_count() != 0);
-            if active.len() >= WINDOW_LIMIT
-                || active
-                    .iter()
-                    .filter_map(|r| r.upgrade())
-                    .any(|r| r.path == path && r.timed_out.load(Ordering::Relaxed))
-            {
+        use std::sync::{Arc, Mutex, atomic::Ordering};
+        let deadline = std::time::Instant::now() + limit;
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            let timed_out = state
+                .active
+                .iter()
+                .filter(|r| r.timed_out.load(Ordering::Relaxed))
+                .collect::<Vec<_>>();
+            if timed_out.iter().any(|r| r.path == path) || timed_out.len() >= WINDOW_LIMIT {
                 return None;
             }
-            let read = Arc::new(WindowRead {
-                path: path.to_owned(),
-                timed_out: false.into(),
-            });
-            active.push(Arc::downgrade(&read));
-            read
-        };
-        let worker = read.clone();
-        let (tx, rx) = mpsc::channel();
-        submit_window(Box::new(move || {
-            let result = work();
-            drop(worker);
-            let _ = tx.send(result);
-        }))?;
-        match rx.recv_timeout(limit) {
-            Ok(result) => Some(result),
+            drop(timed_out);
+            if state.active.len() < WINDOW_LIMIT {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let (next, timeout) = self
+                .0
+                .wake
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = next;
+            if timeout.timed_out() {
+                return None;
+            }
+        }
+        let read = Arc::new(WindowRead {
+            path: path.to_owned(),
+            timed_out: false.into(),
+        });
+        let slot = Arc::new(Mutex::new(None));
+        let out = slot.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let mut pending = Some(WindowTask {
+            guard: ReleaseGuard {
+                read: Some(read.clone()),
+                worker_tx: None,
+                pool: self.0.clone(),
+            },
+            run: Box::new(move || {
+                let result = work();
+                *out.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
+            }),
+            done: done_tx,
+        });
+        while let Some(sender) = state.idle.pop() {
+            let mut task = pending.take().unwrap();
+            task.guard.worker_tx = Some(sender.clone());
+            match sender.send(task) {
+                Ok(()) => break,
+                Err(err) => {
+                    let mut task = err.0;
+                    task.guard.worker_tx = None;
+                    pending = Some(task);
+                }
+            }
+        }
+        if let Some(mut task) = pending {
+            let (sender, receive) = mpsc::channel::<WindowTask>();
+            if std::thread::Builder::new()
+                .name("align-avfoundation-window".into())
+                .spawn(move || {
+                    for task in receive {
+                        let guard = task.guard;
+                        let run = task.run;
+                        let done = task.done;
+                        objc2::rc::autoreleasepool(|_| run());
+                        drop(guard);
+                        let _ = done.send(());
+                    }
+                })
+                .is_err()
+            {
+                task.guard.read.take();
+                return None;
+            }
+            task.guard.worker_tx = Some(sender.clone());
+            if let Err(err) = sender.send(task) {
+                let mut task = err.0;
+                task.guard.worker_tx = None;
+                task.guard.read.take();
+                return None;
+            }
+        }
+        state.active.push(read.clone());
+        drop(state);
+        match done_rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+            Ok(()) => slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take(),
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                WINDOW_WORKER.with_borrow_mut(Option::take);
+                let _state = self
+                    .0
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 read.timed_out.store(true, Ordering::Relaxed);
+                self.0.wake.notify_all();
+                drop(_state);
                 eprintln!(
                     "warning: AVFoundation timed out reading {}; using portable decoding",
                     path.display()
@@ -676,6 +802,129 @@ fn avfoundation_window(
         source.stream_index(),
         Some((start_seconds, duration_seconds)),
     )?;
+    decode_window_reader(
+        path,
+        start_seconds,
+        duration_seconds,
+        source,
+        session,
+        sample_rate,
+    )
+}
+
+struct CachedTrack {
+    track: Retained<AVAssetTrack>,
+    sample_rate: f64,
+    channels: usize,
+    settings: Retained<NSDictionary<NSString, AnyObject>>,
+}
+
+struct CachedAsset {
+    path: PathBuf,
+    revision: String,
+    asset: Retained<AVURLAsset>,
+    tracks: Vec<CachedTrack>,
+}
+
+thread_local! {
+    static ASSET_CACHE: std::cell::RefCell<std::collections::VecDeque<CachedAsset>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+fn reader_for_cached_track(
+    asset: &AVURLAsset,
+    cached: &CachedTrack,
+    window: Option<(f64, f64)>,
+) -> Result<(Reader, f64), DecodeError> {
+    reader_with_settings(
+        asset,
+        &cached.track,
+        cached.sample_rate,
+        cached.channels,
+        &cached.settings,
+        window,
+    )
+}
+
+fn cached_window(
+    entry: &CachedAsset,
+    path: &Path,
+    start: f64,
+    duration: f64,
+    source: AudioAnalysisSource,
+) -> Result<(f64, Vec<f32>), DecodeError> {
+    let track = entry
+        .tracks
+        .get(source.stream_index())
+        .ok_or_else(|| DecodeError::NoAudio(path.display().to_string()))?;
+    let (reader, rate) = reader_for_cached_track(&entry.asset, track, Some((start, duration)))?;
+    decode_window_reader(path, start, duration, source, reader, rate)
+}
+
+fn avfoundation_window_cached(
+    path: &Path,
+    start_seconds: f64,
+    duration_seconds: f64,
+    source: AudioAnalysisSource,
+) -> Result<(f64, Vec<f32>), DecodeError> {
+    // Only ISO-BMFF containers carry an upfront sample table; stream formats
+    // such as MP3 and MPEG-TS build lazy seek state that shifts with read order.
+    if !crate::isobmff::is_candidate(path) {
+        return avfoundation_window(path, start_seconds, duration_seconds, source);
+    }
+    let Some(revision) = align_core::cache::media_revision(path).ok() else {
+        return avfoundation_window(path, start_seconds, duration_seconds, source);
+    };
+    ASSET_CACHE.with_borrow_mut(|cache| {
+        if let Some(index) = cache
+            .iter()
+            .position(|entry| entry.path == path && entry.revision == revision)
+        {
+            let entry = cache.remove(index).unwrap();
+            let result = cached_window(&entry, path, start_seconds, duration_seconds, source);
+            if result.is_ok() {
+                cache.push_back(entry);
+                return result;
+            }
+        }
+        let asset = open_asset(path)?;
+        let tracks = audio_tracks(&asset)?
+            .into_iter()
+            .map(|track| {
+                let (sample_rate, channels, _, _) = stream_format(&track)?;
+                Ok(CachedTrack {
+                    track,
+                    sample_rate,
+                    channels,
+                    settings: pcm_settings(sample_rate, channels),
+                })
+            })
+            .collect::<Result<Vec<_>, DecodeError>>()?;
+        let entry = CachedAsset {
+            path: path.to_owned(),
+            revision,
+            asset,
+            tracks,
+        };
+        let result = cached_window(&entry, path, start_seconds, duration_seconds, source);
+        if result.is_ok() {
+            cache.retain(|old| old.path != path);
+            if cache.len() == 32 {
+                cache.pop_front();
+            }
+            cache.push_back(entry);
+        }
+        result
+    })
+}
+
+fn decode_window_reader(
+    path: &Path,
+    start_seconds: f64,
+    duration_seconds: f64,
+    source: AudioAnalysisSource,
+    session: Reader,
+    sample_rate: f64,
+) -> Result<(f64, Vec<f32>), DecodeError> {
     let want = (duration_seconds * 16_000.0).ceil() as usize + 64;
     let samples = std::cell::RefCell::new(Vec::with_capacity(want.min(16_000 * 12)));
     let mut pipe = crate::mono::MonoPipe::new(
@@ -749,8 +998,7 @@ fn native_blocks(
 
 pub struct AppleNativeBackend;
 
-/// AVFoundation cannot open MXF. The FFmpeg that ships with Align reads it,
-/// as the portable engine does on every other platform.
+/// Route MXF through the portable engine (AVFoundation cannot open it).
 fn is_mxf(path: &Path) -> bool {
     path.extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("mxf"))
@@ -771,7 +1019,12 @@ impl MediaBackend for AppleNativeBackend {
 
     fn local_inspection<'a>(&'a self, path: &'a Path) -> Option<crate::backend::Inspection<'a>> {
         use crate::backend::{Inspection, NativeBlock};
-        let mut wave = crate::pcm::PcmTrack::inspection_wave(path)?;
+        if is_mxf(path) {
+            return None;
+        }
+        let Some(mut wave) = crate::pcm::PcmTrack::inspection_wave(path) else {
+            return crate::isobmff::local_iso_inspection(path, true);
+        };
         let report = wave.probe();
         let sample_rate = wave.sample_rate;
         let channels = wave.channels;
@@ -826,7 +1079,7 @@ impl MediaBackend for AppleNativeBackend {
             return Err(DecodeError::InvalidPcm);
         }
         let audio = audio_tracks(&asset)?;
-        let video = video_probe(&asset, path)?;
+        let video = video_probe(&asset, path, cache)?;
         if audio.is_empty() && video.is_none() {
             return Err(DecodeError::NoAudio(path.display().to_string()));
         }
@@ -890,7 +1143,11 @@ impl MediaBackend for AppleNativeBackend {
         sources: &[AudioAnalysisSource],
         consume: crate::backend::TrackConsumer<'_>,
     ) -> Option<Result<(), DecodeError>> {
-        crate::pcm::fingerprint_tracks(path, sources, consume)
+        crate::pcm::fingerprint_tracks(path, sources, &mut *consume).or_else(|| {
+            is_mxf(path)
+                .then(|| crate::ff::fingerprint_tracks(path, sources, consume))
+                .flatten()
+        })
     }
 
     fn decode_mono_8k(
@@ -968,7 +1225,7 @@ impl MediaBackend for AppleNativeBackend {
         let owned = path.to_path_buf();
         WINDOW_READERS
             .within(path, WINDOW_DEADLINE, move || {
-                avfoundation_window(&owned, start_seconds, duration_seconds, source)
+                avfoundation_window_cached(&owned, start_seconds, duration_seconds, source)
             })
             .unwrap_or_else(portable)
     }
@@ -1011,6 +1268,15 @@ impl MediaBackend for AppleNativeBackend {
 mod tests {
     use super::*;
     use crate::backend::MediaBackend;
+
+    #[test]
+    fn mxf_extension_is_case_insensitive() {
+        assert!(is_mxf(Path::new("clip.MXF")));
+        assert!(is_mxf(Path::new("clip.mxf")));
+        assert!(!is_mxf(Path::new("clip.MTS")));
+        assert!(!is_mxf(Path::new("clip.m2TS")));
+        assert!(!is_mxf(Path::new("clip.mov")));
+    }
 
     /// The sample tables classify picture timing exactly as AVFoundation's
     /// cursor walk does, and are used for movies with compressed sound or
@@ -1349,6 +1615,54 @@ mod tests {
                 "late reader still occupies a slot"
             );
             std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn fifth_waiter_wakes_promptly_when_one_of_four_slots_frees() {
+        use std::sync::{Arc, mpsc};
+        use std::time::{Duration, Instant};
+        let readers = Arc::new(WindowReaders::default());
+        let (started_tx, started_rx) = mpsc::channel();
+        let mut releases = Vec::new();
+        let mut handles = Vec::new();
+        for i in 0..WINDOW_LIMIT {
+            let readers = readers.clone();
+            let started = started_tx.clone();
+            let (release_tx, release_rx) = mpsc::channel();
+            releases.push(release_tx);
+            handles.push(std::thread::spawn(move || {
+                let path = PathBuf::from(format!("busy-{i}.mov"));
+                readers.within(&path, Duration::from_secs(5), move || {
+                    started.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    i
+                })
+            }));
+        }
+        for _ in 0..WINDOW_LIMIT {
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        let waiter_readers = readers.clone();
+        let waiter = std::thread::spawn(move || {
+            let start = Instant::now();
+            let value =
+                waiter_readers.within(Path::new("fifth.mov"), Duration::from_secs(5), || 42);
+            (value, start.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(25));
+        releases[0].send(()).unwrap();
+        let (value, elapsed) = waiter.join().unwrap();
+        assert_eq!(value, Some(42));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "fifth waiter stalled: {elapsed:?}"
+        );
+        for release in &releases[1..] {
+            release.send(()).unwrap();
+        }
+        for handle in handles {
+            assert!(handle.join().unwrap().is_some());
         }
     }
 
