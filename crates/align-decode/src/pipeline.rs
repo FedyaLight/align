@@ -38,52 +38,101 @@ fn map_media<T: Sync + Send, R: Send>(
     run: impl Fn(&T, bool) -> Option<R> + Sync + Send,
 ) -> Vec<R> {
     use align_core::parallel::{par_map, worker_limit};
-    use std::sync::Mutex;
+    use std::cmp::Reverse;
+    use std::collections::{BinaryHeap, VecDeque};
+    use std::sync::{Condvar, Mutex};
     let limit = worker_limit(8).min(items.len());
     let normal = |item: &T| run(item, false).expect("the unrestricted route returns an outcome");
     if limit <= INSPECT_WORKERS {
         return par_map(items, limit, normal);
     }
-    let (local, restricted): (Vec<_>, Vec<_>) =
-        (0..items.len()).partition(|&i| likely_local(&items[i]));
-    let reserved = INSPECT_WORKERS.min(restricted.len());
-    let workers = limit.min(reserved + local.len());
-    let local = Mutex::new(local.into_iter());
-    let restricted = Mutex::new(restricted.into_iter());
-    let mut outcomes = Vec::with_capacity(items.len());
-    let mut retry = Vec::new();
-    for batch in par_map(&(0..workers).collect::<Vec<_>>(), workers, |&worker| {
-        let mut batch = Vec::new();
-        loop {
-            let next = if worker < reserved {
-                restricted.lock().unwrap().next()
-            } else {
-                None
-            };
-            if let Some(i) = next {
-                batch.push((i, Some(normal(&items[i]))));
-            } else if let Some(i) = {
-                let mut queue = local.lock().unwrap();
-                queue.next()
-            } {
-                batch.push((i, run(&items[i], true)));
-            } else {
-                break;
-            }
-        }
-        batch
-    }) {
-        for (i, result) in batch {
-            if let Some(result) = result {
-                outcomes.push((i, result));
-            } else {
-                retry.push(i);
-            }
+    struct QueueState {
+        local: VecDeque<usize>,
+        restricted: BinaryHeap<Reverse<usize>>,
+        active_local: usize,
+    }
+    enum Job {
+        Local(usize),
+        Restricted(usize),
+    }
+    let mut state = QueueState {
+        local: VecDeque::new(),
+        restricted: BinaryHeap::new(),
+        active_local: 0,
+    };
+    for (i, item) in items.iter().enumerate() {
+        if likely_local(item) {
+            state.local.push_back(i);
+        } else {
+            state.restricted.push(Reverse(i));
         }
     }
-    outcomes.extend(par_map(&retry, INSPECT_WORKERS, |&i| {
-        (i, normal(&items[i]))
-    }));
+    let (queue, ready) = (Mutex::new(state), Condvar::new());
+    let mut outcomes = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..limit.min(items.len()))
+            .map(|worker_id| {
+                let queue = &queue;
+                let ready = &ready;
+                let normal = &normal;
+                let run = &run;
+                scope.spawn(move || {
+                    let mut batch = Vec::new();
+                    loop {
+                        let job = {
+                            let mut state = queue.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if worker_id < INSPECT_WORKERS
+                                    && let Some(Reverse(i)) = state.restricted.pop()
+                                {
+                                    break Job::Restricted(i);
+                                }
+                                if let Some(i) = state.local.pop_front() {
+                                    state.active_local += 1;
+                                    break Job::Local(i);
+                                }
+                                if worker_id < INSPECT_WORKERS && state.active_local > 0 {
+                                    state = ready.wait(state).unwrap_or_else(|e| e.into_inner());
+                                } else {
+                                    return batch;
+                                }
+                            }
+                        };
+                        match job {
+                            Job::Restricted(i) => batch.push((i, normal(&items[i]))),
+                            Job::Local(i) => {
+                                // A panicking local job must not strand waiting workers.
+                                let result =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        run(&items[i], true)
+                                    }));
+                                let mut state = queue.lock().unwrap_or_else(|e| e.into_inner());
+                                state.active_local -= 1;
+                                match result {
+                                    Ok(Some(result)) => batch.push((i, result)),
+                                    Ok(None) => {
+                                        state.restricted.push(Reverse(i));
+                                        ready.notify_one();
+                                    }
+                                    Err(payload) => {
+                                        ready.notify_all();
+                                        drop(state);
+                                        std::panic::resume_unwind(payload);
+                                    }
+                                }
+                                if state.local.is_empty() && state.active_local == 0 {
+                                    ready.notify_all();
+                                }
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().unwrap())
+            .collect::<Vec<_>>()
+    });
     outcomes.sort_unstable_by_key(|(i, _)| *i);
     outcomes.into_iter().map(|(_, r)| r).collect()
 }
@@ -309,7 +358,7 @@ struct AnalysisKey {
 }
 
 struct Analysis {
-    fingerprints: Vec<align_core::Fingerprint>,
+    fingerprints: std::sync::Arc<Vec<align_core::Fingerprint>>,
     flux: Vec<u8>,
     waveform: Option<Vec<f32>>,
 }
@@ -615,11 +664,11 @@ impl Pipeline {
             .iter()
             .map(|c| (c.id.clone(), c.url.clone()))
             .collect();
-        let provider = BackendWindowProvider {
-            worker_cap: self.decode_worker_cap(&clips),
-            decode: self.backend.window_decoder(),
-            clips: clip_paths,
-        };
+        let provider = BackendWindowProvider::new(
+            self.decode_worker_cap(&clips),
+            self.backend.window_decoder(),
+            clip_paths,
+        );
         if let Some(p) = &progress {
             p(PipelineProgress::basic(
                 Phase::Refine,
@@ -633,6 +682,11 @@ impl Pipeline {
         let refine_progress: Option<Box<dyn Fn(align_core::RefineEvent) + Send + Sync>> =
             progress.as_ref().map(|p| {
                 let candidates = &candidates;
+                let mut by_pair: rustc_hash::FxHashMap<(&ClipId, &ClipId), usize> =
+                    rustc_hash::FxHashMap::default();
+                for (idx, m) in candidates.iter().enumerate() {
+                    by_pair.entry((&m.left, &m.right)).or_insert(idx);
+                }
                 Box::new(move |event: align_core::RefineEvent| {
                     let stage = match event.stage {
                         align_core::RefineStage::Refined => align_core::MatchPreviewStage::Refined,
@@ -644,9 +698,9 @@ impl Pipeline {
                         PipelineProgress::basic(Phase::Refine, event.completed, event.total, None);
                     out.preview = Some(
                         match event.refined.as_ref().or_else(|| {
-                            candidates
-                                .iter()
-                                .find(|m| m.left == event.left && m.right == event.right)
+                            by_pair
+                                .get(&(&event.left, &event.right))
+                                .map(|&idx| &candidates[idx])
                         }) {
                             Some(candidate) => preview(candidate, stage),
                             None => align_core::MatchPreview {
@@ -794,25 +848,13 @@ impl Pipeline {
     }
 
     fn decode_worker_cap(&self, clips: &[Clip]) -> usize {
-        // Other video containers need external decoders with their own threads.
+        // Other video containers use external or transport-stream demuxers
+        // whose random window seeks contend heavily on external media.
         let external = clips.iter().any(|clip| {
             crate::portable::is_video_container(&clip.url)
                 && !crate::isobmff::is_candidate(&clip.url)
         });
-        // AVFoundation keeps four window readers; a window past them is read
-        // by the portable engine instead. Its windows stay at four workers
-        // unless every clip's windows come from the PCM readers the native
-        // engine uses for WAV files and linear PCM movies.
-        let avfoundation = self.backend.kind() == BackendKind::AppleNative
-            && !clips.iter().all(|clip| {
-                clip.url
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
-                    || (crate::isobmff::is_candidate(&clip.url)
-                        && (0..clip.audio.len())
-                            .all(|stream| crate::pcm::PcmTrack::open(&clip.url, stream).is_some()))
-            });
-        if external || avfoundation { 4 } else { 8 }
+        if external { 4 } else { 8 }
     }
 
     /// Inspects files on bounded workers. Outcomes keep input order, so clips
@@ -842,6 +884,7 @@ impl Pipeline {
             |url| {
                 url.extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+                    || crate::isobmff::is_candidate(url)
             },
             |url, local_only| {
                 if cancelled(cancel) {
@@ -1000,7 +1043,7 @@ impl Pipeline {
                 let cache = base_cache?;
                 let ext = url.extension()?;
                 let external = ext.eq_ignore_ascii_case("mxf")
-                    || (ext.eq_ignore_ascii_case("mts")
+                    || ((ext.eq_ignore_ascii_case("mts") || ext.eq_ignore_ascii_case("m2ts"))
                         && self.backend.kind() == BackendKind::Portable);
                 external.then(|| cache.decoder_variant("ltc-presented"))
             });
@@ -1217,7 +1260,7 @@ impl Pipeline {
         struct Variant {
             flux: Vec<u8>,
             source: AudioAnalysisSource,
-            fingerprints: Vec<Fingerprint>,
+            fingerprints: std::sync::Arc<Vec<Fingerprint>>,
             waveform: Option<Vec<f32>>,
         }
         let total = clips.len();
@@ -1297,7 +1340,7 @@ impl Pipeline {
                         let analysis = analyses.get(&analysis_key(revision, source))?;
                         Some(Variant {
                             source: *source,
-                            fingerprints: analysis.fingerprints.clone(),
+                            fingerprints: std::sync::Arc::clone(&analysis.fingerprints),
                             flux: analysis.flux.clone(),
                             waveform: analysis.waveform.clone(),
                         })
@@ -1351,15 +1394,25 @@ impl Pipeline {
                     .all(|entry| entry.as_ref().is_none_or(|entry| !entry.exists()));
             if cold {
                 let mut states: Vec<_> = sources.iter().map(|_| start()).collect();
-                match self
-                    .backend
-                    .fingerprint_tracks(&clip.url, &sources, &mut |index, block| {
+                let batch = if local_only {
+                    crate::pcm::fingerprint_tracks(&clip.url, &sources, &mut |index, block| {
                         if cancelled(cancel) {
                             return Err(crate::DecodeError::Cancelled);
                         }
                         feed(&mut states[index], block);
                         Ok(())
-                    }) {
+                    })
+                } else {
+                    self.backend
+                        .fingerprint_tracks(&clip.url, &sources, &mut |index, block| {
+                            if cancelled(cancel) {
+                                return Err(crate::DecodeError::Cancelled);
+                            }
+                            feed(&mut states[index], block);
+                            Ok(())
+                        })
+                };
+                match batch {
                     Some(Ok(())) => batched = states,
                     Some(Err(crate::DecodeError::Cancelled)) => {
                         return Err(PipelineError::Cancelled);
@@ -1401,7 +1454,7 @@ impl Pipeline {
                         };
                         return Ok(Variant {
                             source,
-                            fingerprints: cached,
+                            fingerprints: std::sync::Arc::new(cached),
                             flux,
                             waveform,
                         });
@@ -1430,7 +1483,7 @@ impl Pipeline {
                     Ok(Variant {
                         flux: if use_flux { flux } else { Vec::new() },
                         source,
-                        fingerprints,
+                        fingerprints: std::sync::Arc::new(fingerprints),
                         waveform,
                     })
                 })();
@@ -1453,7 +1506,7 @@ impl Pipeline {
                     analyses.insert(
                         analysis_key(revision, &variant.source),
                         Analysis {
-                            fingerprints: variant.fingerprints.clone(),
+                            fingerprints: std::sync::Arc::clone(&variant.fingerprints),
                             flux: variant.flux.clone(),
                             waveform: variant.waveform.clone(),
                         },
@@ -1596,7 +1649,7 @@ impl Pipeline {
                 }
                 features.push(align_core::ClipFingerprints {
                     clip_id: clip.id.clone(),
-                    fingerprints: variant.fingerprints,
+                    fingerprints: std::sync::Arc::unwrap_or_clone(variant.fingerprints),
                 });
             }
             return Ok(FingerprintRun {
@@ -1609,10 +1662,10 @@ impl Pipeline {
 
         // Automatic multi-stream selection: most shared hashes wins.
         // Ties select the lowest channel index.
-        let mut first_owner: HashMap<u64, &ClipId> = HashMap::new();
-        let mut shared: HashSet<u64> = HashSet::new();
+        let mut first_owner: rustc_hash::FxHashMap<u64, &ClipId> = Default::default();
+        let mut shared: rustc_hash::FxHashSet<u64> = Default::default();
         for (clip, variants) in &analysed {
-            let hashes: HashSet<u64> = variants
+            let hashes: rustc_hash::FxHashSet<u64> = variants
                 .iter()
                 .flat_map(|v| v.fingerprints.iter().map(|f| f.hash))
                 .collect();
@@ -1653,7 +1706,7 @@ impl Pipeline {
                 }
                 features.push(align_core::ClipFingerprints {
                     clip_id: clip.id.clone(),
-                    fingerprints: v.fingerprints,
+                    fingerprints: std::sync::Arc::unwrap_or_clone(v.fingerprints),
                 });
             }
         }
@@ -2362,6 +2415,47 @@ mod tests {
             },
         );
         assert_eq!(results, jobs);
+    }
+
+    #[test]
+    fn local_retries_run_while_another_local_job_is_slow() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        if align_core::parallel::worker_limit(8) <= INSPECT_WORKERS {
+            return;
+        }
+        let slow_started = AtomicBool::new(false);
+        let retry_ran = AtomicBool::new(false);
+        let overlapped = AtomicBool::new(false);
+        let jobs = [0, 1, 2, 3, 4];
+        let results = map_media(
+            &jobs,
+            |_| true,
+            |&i, local_only| {
+                if local_only && i == 0 {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    slow_started.store(true, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(80));
+                    while !retry_ran.load(Ordering::SeqCst) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    overlapped.store(retry_ran.load(Ordering::SeqCst), Ordering::SeqCst);
+                    Some(i)
+                } else if local_only {
+                    None
+                } else {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !slow_started.load(Ordering::SeqCst) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    retry_ran.store(true, Ordering::SeqCst);
+                    Some(i)
+                }
+            },
+        );
+        assert_eq!(results, jobs);
+        assert!(overlapped.load(Ordering::SeqCst));
     }
 
     /// Cancelling while every worker is busy used to end as "no media" once

@@ -143,7 +143,7 @@ impl PreparedAudio {
     #[cfg(target_os = "macos")]
     pub(crate) fn remember(&self, path: &Path, revision: String, decode: PreparedDecode) {
         let mut entries = self.0.lock().unwrap();
-        if entries.len() < 4 {
+        if entries.len() < 32 {
             entries.insert(path.to_owned(), (revision, decode));
         }
     }
