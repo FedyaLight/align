@@ -344,6 +344,30 @@ pub fn camera_clock(result: &SyncResult, constraints: &[SyncConstraint]) -> Came
         })
         .collect();
 
+    let mut by_camera: HashMap<&str, Vec<&Placed>> = HashMap::new();
+    for p in &placed {
+        if let Some(camera) = p.clip.source_identifier.as_deref() {
+            by_camera.entry(camera).or_default().push(p);
+        }
+    }
+    let chronological: HashMap<_, Vec<_>> = by_camera
+        .iter()
+        .map(|(&camera, clips)| {
+            let mut anchors: Vec<_> = clips
+                .iter()
+                .filter_map(|p| Some((p.clock?, *p)))
+                .filter(|(_, p)| p.sound)
+                .collect();
+            // Only sound supplies chronology; keep the original stable tie order.
+            anchors.sort_by(|a, b| {
+                a.1.island
+                    .cmp(&b.1.island)
+                    .then_with(|| a.1.start.total_cmp(&b.1.start))
+            });
+            (camera, anchors)
+        })
+        .collect();
+
     let mut report = CameraClockReport::default();
     for clip in result.unmatched.iter().filter_map(|id| clips.get(id)) {
         let Some(camera) = clip.source_identifier.as_deref() else {
@@ -357,11 +381,9 @@ pub fn camera_clock(result: &SyncResult, constraints: &[SyncConstraint]) -> Came
         {
             continue;
         }
-        let camera_clips: Vec<&Placed> = placed
-            .iter()
-            .filter(|p| p.clip.source_identifier.as_deref() == Some(camera))
-            .collect();
-        match estimate_one(result, constraints, clip, &camera_clips, &placed) {
+        let camera_clips = by_camera.get(camera).map_or(&[][..], Vec::as_slice);
+        let anchors = chronological.get(camera).map_or(&[][..], Vec::as_slice);
+        match estimate_one(result, constraints, clip, camera_clips, anchors, &placed) {
             Ok(estimate) => report.estimates.push(estimate),
             Err(refusal) => report.refusals.push((clip.id.clone(), refusal)),
         }
@@ -438,6 +460,7 @@ fn estimate_one(
     constraints: &[SyncConstraint],
     clip: &Clip,
     camera_clips: &[&Placed],
+    chronological: &[(f64, &Placed)],
     placed: &[Placed],
 ) -> Result<CameraClockEstimate, CameraClockRefusal> {
     if result.temporal_policy.resolve(&clip.id) == TemporalMode::Timecode {
@@ -448,14 +471,8 @@ fn estimate_one(
         .iter()
         .filter_map(|p| Some((p.clock?, *p)))
         .filter(|(_, p)| p.sound);
-    // Only sound supplies chronology. Sorting by the recording date first
-    // would interleave takes from before and after a backward adjustment.
-    let mut chronological: Vec<_> = anchors.clone().collect();
-    chronological.sort_by(|a, b| {
-        a.1.island
-            .cmp(&b.1.island)
-            .then_with(|| a.1.start.total_cmp(&b.1.start))
-    });
+    // Sorting by the recording date first would interleave takes from before
+    // and after a backward adjustment.
     for ((earlier, a), (later, b)) in chronological.iter().zip(chronological.iter().skip(1)) {
         let elapsed = b.start - a.start;
         // The adjustment could have happened anywhere in the unobserved

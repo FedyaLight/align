@@ -65,7 +65,8 @@ pub fn solve(
     let mut ordered_roots: Vec<&ClipId> = clips.iter().collect();
     ordered_roots.sort_by(|a, b| a.0.cmp(&b.0));
     let mut visited: HashSet<&ClipId> = HashSet::new();
-    let mut islands = Vec::new();
+    let mut components = Vec::new();
+    let mut component_of: HashMap<&ClipId, usize> = HashMap::new();
     for root in ordered_roots {
         if visited.contains(root) {
             continue;
@@ -74,6 +75,7 @@ pub fn solve(
         let mut component: Vec<ClipId> = Vec::new();
         visited.insert(root);
         while let Some(current) = queue.pop_front() {
+            component_of.insert(current, components.len());
             component.push((*current).clone());
             if let Some(edges) = adjacency.get(current) {
                 for edge in edges {
@@ -88,16 +90,21 @@ pub fn solve(
                 }
             }
         }
-        let members: HashSet<&ClipId> = component.iter().collect();
-        let edges: Vec<PairwiseMatch> = usable
-            .iter()
-            .filter(|m| members.contains(&m.left) && members.contains(&m.right))
-            .map(|m| (*m).clone())
-            .collect();
-        islands.push(SolvedIsland {
-            placements: solve_component(component, &edges, preferred_roots),
-        });
+        components.push(component);
     }
+    let mut component_edges = vec![Vec::new(); components.len()];
+    for m in usable {
+        if let Some(&index) = component_of.get(&m.left) {
+            component_edges[index].push(m.clone());
+        }
+    }
+    let mut islands: Vec<SolvedIsland> = components
+        .into_iter()
+        .zip(component_edges)
+        .map(|(component, edges)| SolvedIsland {
+            placements: solve_component(component, &edges, preferred_roots),
+        })
+        .collect();
     islands.sort_by(|a, b| {
         let fa = a
             .placements
@@ -145,9 +152,16 @@ fn solve_component(
             .collect();
     }
     let mut degree: HashMap<&ClipId, f64> = HashMap::new();
+    let mut max_confidence: HashMap<&ClipId, f64> = HashMap::new();
     for e in edges {
         *degree.entry(&e.left).or_default() += e.confidence;
         *degree.entry(&e.right).or_default() += e.confidence;
+        for clip in [&e.left, &e.right] {
+            max_confidence
+                .entry(clip)
+                .and_modify(|confidence| *confidence = confidence.max(e.confidence))
+                .or_insert(e.confidence);
+        }
     }
     // First maximal in input order on full ties (strict improvement only),
     // ties on score are broken toward the smaller ID.
@@ -180,11 +194,33 @@ fn solve_component(
     let mut log_rates: HashMap<ClipId, f64> = HashMap::new();
     let mut offsets: HashMap<ClipId, f64> = HashMap::new();
     for _ in 0..policy::IRLS_ITERATIONS {
-        log_rates = solve_equations(&clips, &root, &indices, edges, &weights, |e| e.rate.ln());
-        let lr = log_rates.clone();
-        offsets = solve_equations(&clips, &root, &indices, edges, &weights, |e| {
-            lr.get(&e.right).copied().unwrap_or(0.0).exp() * e.offset
+        let count = indices.len();
+        let mut matrix = vec![0.0; count * count];
+        for (edge, weight) in edges.iter().zip(&weights) {
+            let terms = [
+                (indices.get(&edge.left), 1.0),
+                (indices.get(&edge.right), -1.0),
+            ];
+            for (row, rc) in terms {
+                if let Some(&row) = row {
+                    for (col, cc) in terms {
+                        if let Some(&col) = col {
+                            matrix[row * count + col] += weight * rc * cc;
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..count {
+            matrix[i * count + i] += 1e-12;
+        }
+        let pivots = lu_factor(&mut matrix, count);
+        let rate_rhs = equation_rhs(&indices, edges, &weights, |e| e.rate.ln());
+        log_rates = solution_map(&clips, &indices, lu_solve(&matrix, &pivots, &rate_rhs));
+        let offset_rhs = equation_rhs(&indices, edges, &weights, |e| {
+            log_rates.get(&e.right).copied().unwrap_or(0.0).exp() * e.offset
         });
+        offsets = solution_map(&clips, &indices, lu_solve(&matrix, &pivots, &offset_rhs));
         for (i, edge) in edges.iter().enumerate() {
             let lr_l = log_rates.get(&edge.left).copied().unwrap_or(0.0);
             let lr_r = log_rates.get(&edge.right).copied().unwrap_or(0.0);
@@ -219,12 +255,7 @@ fn solve_component(
     let mut placements: Vec<SolvedPlacement> = clips
         .iter()
         .map(|clip| {
-            let confidence = edges
-                .iter()
-                .filter(|e| &e.left == clip || &e.right == clip)
-                .map(|e| e.confidence)
-                .fold(None::<f64>, |acc, c| Some(acc.map_or(c, |a: f64| a.max(c))))
-                .unwrap_or(1.0);
+            let confidence = max_confidence.get(clip).copied().unwrap_or(1.0);
             SolvedPlacement {
                 clip_id: clip.clone(),
                 rate: log_rates.get(clip).copied().unwrap_or(0.0).exp(),
@@ -280,14 +311,16 @@ fn propagate_mappings(
         }
     }
 
+    let mut tree_adj: HashMap<&ClipId, Vec<&PairwiseMatch>> = HashMap::new();
+    for edge in tree {
+        tree_adj.entry(&edge.left).or_default().push(edge);
+        tree_adj.entry(&edge.right).or_default().push(edge);
+    }
     while let Some(parent) = queue.pop_front() {
         let Some(parent_map) = result.get(&parent).cloned() else {
             continue;
         };
-        for edge in &tree {
-            if edge.left != parent && edge.right != parent {
-                continue;
-            }
+        for edge in tree_adj.get(&parent).into_iter().flatten() {
             let child = if edge.left == parent {
                 &edge.right
             } else {
@@ -368,41 +401,33 @@ fn propagate_mappings(
     result
 }
 
-fn solve_equations(
-    nodes: &[ClipId],
-    root: &ClipId,
+fn equation_rhs(
     indices: &HashMap<&ClipId, usize>,
     edges: &[PairwiseMatch],
     weights: &[f64],
     rhs: impl Fn(&PairwiseMatch) -> f64,
-) -> HashMap<ClipId, f64> {
-    let count = indices.len();
-    if count == 0 {
-        return [(root.clone(), 0.0)].into_iter().collect();
-    }
-    let mut matrix = vec![vec![0.0; count]; count];
-    let mut vector = vec![0.0; count];
+) -> Vec<f64> {
+    let mut vector = vec![0.0; indices.len()];
     for (edge, weight) in edges.iter().zip(weights.iter()) {
         let value = rhs(edge);
         let terms = [
             (indices.get(&edge.left), 1.0),
             (indices.get(&edge.right), -1.0),
         ];
-        let active: Vec<(usize, f64)> = terms
-            .iter()
-            .filter_map(|(i, c)| i.map(|idx| (*idx, *c)))
-            .collect();
-        for (row, rc) in &active {
-            vector[*row] += weight * rc * value;
-            for (col, cc) in &active {
-                matrix[*row][*col] += weight * rc * cc;
+        for (row, rc) in terms {
+            if let Some(&row) = row {
+                vector[row] += weight * rc * value;
             }
         }
     }
-    for (i, row) in matrix.iter_mut().enumerate().take(count) {
-        row[i] += 1e-12;
-    }
-    let solution = gaussian_solve(&matrix, &vector);
+    vector
+}
+
+fn solution_map(
+    nodes: &[ClipId],
+    indices: &HashMap<&ClipId, usize>,
+    solution: Vec<f64>,
+) -> HashMap<ClipId, f64> {
     let mut out: HashMap<ClipId, f64> = nodes.iter().map(|n| (n.clone(), 0.0)).collect();
     for (clip, idx) in indices {
         out.insert((*clip).clone(), solution[*idx]);
@@ -410,46 +435,63 @@ fn solve_equations(
     out
 }
 
-/// Gaussian elimination with partial pivoting. First-maximal pivot (strict
+/// LU factorization with partial pivoting. First-maximal pivot (strict
 /// `>` comparison) keeps tie-breaking deterministic.
-fn gaussian_solve(matrix: &[Vec<f64>], rhs: &[f64]) -> Vec<f64> {
-    let n = matrix.len();
-    let mut m: Vec<Vec<f64>> = matrix.to_vec();
-    let mut v: Vec<f64> = rhs.to_vec();
+fn lu_factor(m: &mut [f64], n: usize) -> Vec<usize> {
+    let mut pivots = Vec::with_capacity(n);
     for col in 0..n {
         let mut pivot = col;
         for row in (col + 1)..n {
-            if m[row][col].abs() > m[pivot][col].abs() {
+            if m[row * n + col].abs() > m[pivot * n + col].abs() {
                 pivot = row;
             }
         }
+        pivots.push(pivot);
         if pivot != col {
-            m.swap(pivot, col);
-            v.swap(pivot, col);
+            for i in 0..n {
+                m.swap(pivot * n + i, col * n + i);
+            }
         }
-        let divisor = m[col][col];
+        let divisor = m[col * n + col];
         if divisor.abs() <= 1e-18 {
+            for row in (col + 1)..n {
+                m[row * n + col] = 0.0;
+            }
             continue;
         }
         for row in (col + 1)..n {
-            let factor = m[row][col] / divisor;
+            let factor = m[row * n + col] / divisor;
+            m[row * n + col] = factor;
             if factor == 0.0 {
                 continue;
             }
-            // Split the borrow so pivot and target rows do not alias.
-            let (top, bottom) = m.split_at_mut(row);
-            let pivot_row = &top[col];
-            for (item, slot) in bottom[0].iter_mut().enumerate().take(n).skip(col) {
-                *slot -= factor * pivot_row[item];
+            for item in (col + 1)..n {
+                m[row * n + item] -= factor * m[col * n + item];
             }
-            v[row] -= factor * v[col];
+        }
+    }
+    pivots
+}
+
+fn lu_solve(m: &[f64], pivots: &[usize], rhs: &[f64]) -> Vec<f64> {
+    let n = pivots.len();
+    let mut v = rhs.to_vec();
+    for (col, &pivot) in pivots.iter().enumerate() {
+        v.swap(col, pivot);
+    }
+    for col in 0..n {
+        for row in (col + 1)..n {
+            let factor = m[row * n + col];
+            if factor != 0.0 {
+                v[row] -= factor * v[col];
+            }
         }
     }
     let mut out = vec![0.0; n];
     for row in (0..n).rev() {
-        let known: f64 = ((row + 1)..n).map(|c| m[row][c] * out[c]).sum();
-        if m[row][row].abs() > 1e-18 {
-            out[row] = (v[row] - known) / m[row][row];
+        let known: f64 = ((row + 1)..n).map(|c| m[row * n + c] * out[c]).sum();
+        if m[row * n + row].abs() > 1e-18 {
+            out[row] = (v[row] - known) / m[row * n + row];
         }
     }
     out
@@ -753,8 +795,28 @@ mod tests {
     #[test]
     fn gaussian_solver_matches_known_system() {
         // 2x + y = 5; x + 3y = 6  →  x = 1.8, y = 1.4.
-        let x = gaussian_solve(&[vec![2.0, 1.0], vec![1.0, 3.0]], &[5.0, 6.0]);
+        let mut matrix = vec![2.0, 1.0, 1.0, 3.0];
+        let pivots = lu_factor(&mut matrix, 2);
+        let x = lu_solve(&matrix, &pivots, &[5.0, 6.0]);
         assert!((x[0] - 1.8).abs() < 1e-12);
         assert!((x[1] - 1.4).abs() < 1e-12);
+        let y = lu_solve(&matrix, &pivots, &[4.0, 7.0]);
+        assert!((y[0] - 1.0).abs() < 1e-12);
+        assert!((y[1] - 2.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn lu_handles_later_pivot_and_singular_column() {
+        let mut matrix = vec![4.0, 1.0, 1.0, 2.0, 1.0, 3.0, 1.0, 4.0, 1.0];
+        let pivots = lu_factor(&mut matrix, 3);
+        assert_eq!(pivots, vec![0, 2, 2]);
+        let result = lu_solve(&matrix, &pivots, &[9.0, 13.0, 12.0]);
+        for (actual, expected) in result.iter().zip([1.0, 2.0, 3.0]) {
+            assert!((actual - expected).abs() < 1e-12);
+        }
+        let mut singular = vec![0.0, 1.0, 0.0, 2.0];
+        let pivots = lu_factor(&mut singular, 2);
+        assert_eq!(lu_solve(&singular, &pivots, &[1.0, 2.0]), vec![0.0, 1.0]);
+        assert!(lu_solve(&[], &[], &[]).is_empty());
     }
 }

@@ -81,9 +81,8 @@ impl PiecewiseTimeMapping {
             n - 1
         } else {
             self.points
-                .iter()
-                .position(|p| p.source >= source)
-                .unwrap_or(n - 1)
+                .partition_point(|p| p.source < source)
+                .clamp(1, n - 1)
         };
         let (lo, hi) = (self.points[upper - 1], self.points[upper]);
         let span = hi.source - lo.source;

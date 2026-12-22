@@ -85,6 +85,8 @@ impl ClipOrderContext {
                     .or_default()
                     .push(edit);
             }
+            let mut tracks: Vec<_> = tracks.into_iter().collect();
+            tracks.sort_by(|a, b| a.0.cmp(&b.0));
             for (group, mut edits) in tracks {
                 imported_groups.insert(group.clone());
                 edits.sort_by(|a, b| {
@@ -260,7 +262,7 @@ pub fn enforce_clip_order(
     });
 
     let mut accepted_indices = Vec::new();
-    let mut accepted_edges = Vec::new();
+    let mut accepted_edges: HashMap<(&str, &str), Vec<(usize, usize)>> = HashMap::new();
     for (index, candidate) in ranked {
         if candidate.evidence == MatchEvidence::SpannedMetadata {
             accepted_indices.push(index);
@@ -270,15 +272,16 @@ pub fn enforce_clip_order(
             accepted_indices.push(index);
             continue;
         };
-        let crosses = accepted_edges.iter().any(|other: &OrderedEdge<'_>| {
-            other.low_group == edge.low_group
-                && other.high_group == edge.high_group
-                && ((other.low_rank < edge.low_rank && other.high_rank > edge.high_rank)
-                    || (other.low_rank > edge.low_rank && other.high_rank < edge.high_rank))
+        let edges = accepted_edges
+            .entry((edge.low_group, edge.high_group))
+            .or_default();
+        let crosses = edges.iter().any(|&(low, high)| {
+            (low < edge.low_rank && high > edge.high_rank)
+                || (low > edge.low_rank && high < edge.high_rank)
         });
         if !crosses {
             accepted_indices.push(index);
-            accepted_edges.push(edge);
+            edges.push((edge.low_rank, edge.high_rank));
         }
     }
     accepted_indices.sort_unstable();
@@ -505,6 +508,19 @@ mod tests {
         );
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].left, ClipId::new("a2"));
+    }
+
+    #[test]
+    fn clips_on_multiple_imported_tracks_choose_first_sorted_group() {
+        let clips = [clip("a", "/a/a.wav", 1)];
+        let timeline = ImportedTimeline {
+            aaf_track_numbers: Vec::new(),
+            name: "Multiple tracks".to_string(),
+            frame_duration: MediaTime::new(1, 25),
+            edits: vec![edit("later", "a", 2, 0.0), edit("first", "a", 1, 0.0)],
+        };
+        let context = ClipOrderContext::from_clips(&clips, Some(&timeline));
+        assert_eq!(context.entries[&ClipId::new("a")].group, "audio:1");
     }
 
     #[test]
