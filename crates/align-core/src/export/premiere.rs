@@ -1653,7 +1653,7 @@ fn file_block(item: &ExportItem, media_type: MediaKind, media: &MediaUse, stereo
     let (media_url, duration, rate) = (&media.url, media.duration, media.rate);
     let clip = &item.clip;
     let file_name = media_url.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let absolute = crate::model::file_url(media_url);
+    let absolute = crate::model::fcp7_file_url(media_url);
     let mut xml = format!(
         "                <file id=\"{id}\">\n                  <name>{}</name>\n                  <pathurl>{}</pathurl>\n                  <duration>{duration}</duration>\n",
         xml_text::escape(file_name),
@@ -2644,5 +2644,74 @@ mod tests {
         assert_eq!(xml.matches("VideoSideEffect").count(), 1);
         assert_eq!(xml.matches("AudioSideEffect").count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Premiere Pro on Windows turns `file:///D:/...` (without `localhost`)
+    /// into `\\\D:\...` on import, breaking media lookup. Windows local drives
+    /// export as `file://localhost/D%3a/...`, UNC paths as `file://server/share/...`,
+    /// and exported XML round-trips cleanly through Align's FCP7 reader.
+    #[test]
+    fn windows_drive_and_unc_pathurls_export_and_round_trip() {
+        use crate::xml::read_timeline;
+
+        let mut timeline = fixture_timeline();
+        let cam = timeline.islands[0]
+            .clips
+            .iter_mut()
+            .find(|i| i.clip.id.0 == "cam")
+            .expect("camera item");
+        cam.clip.url = PathBuf::from(r"\\?\D:\Media\Scene 1\Café #1 & 2%.mov");
+        let rec = timeline.islands[0]
+            .clips
+            .iter_mut()
+            .find(|i| i.clip.id.0 == "rec")
+            .expect("recorder item");
+        rec.clip.url = PathBuf::from(r"\\server\share\My Folder\a.wav");
+
+        for format in [
+            TimelineExportFormat::PremiereXML,
+            TimelineExportFormat::ResolveXML,
+        ] {
+            let xml = write(&timeline, format, PremiereOptions::default());
+            assert!(
+                xml.contains(
+                    "<pathurl>file://localhost/D%3a/Media/Scene%201/Caf%C3%A9%20%231%20%26%202%25.mov</pathurl>"
+                ),
+                "{format:?}: {xml}"
+            );
+            assert!(
+                !xml.contains("<pathurl>file:///D:"),
+                "missing localhost breaks Windows Premiere Pro: {xml}"
+            );
+            assert!(
+                xml.contains("<pathurl>file://server/share/My%20Folder/a.wav</pathurl>"),
+                "{format:?}: {xml}"
+            );
+            assert!(
+                !xml.contains("<pathurl>file:////"),
+                "four-slash UNC breaks editors: {xml}"
+            );
+        }
+
+        // Round-trip exported Premiere XML through Align's FCP7 importer.
+        let dir = tempfile::tempdir().unwrap();
+        let xml_path = dir.path().join("windows-paths.xml");
+        let xml = write(
+            &timeline,
+            TimelineExportFormat::PremiereXML,
+            PremiereOptions::default(),
+        );
+        std::fs::write(&xml_path, xml).unwrap();
+        let draft = read_timeline(&xml_path, None).expect("read exported Premiere XML");
+        let urls = draft.media_urls();
+        assert!(
+            urls.contains(&PathBuf::from("D:/Media/Scene 1/Café #1 & 2%.mov")),
+            "{urls:?}"
+        );
+        #[cfg(windows)]
+        let expected_unc = PathBuf::from(r"\\server\share\My Folder\a.wav");
+        #[cfg(not(windows))]
+        let expected_unc = PathBuf::from("//server/share/My Folder/a.wav");
+        assert!(urls.contains(&expected_unc), "{urls:?}");
     }
 }

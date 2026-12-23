@@ -935,9 +935,14 @@ pub fn rewrite_media_paths(
         } else {
             fcpxml_url(value, relocation.from)
         };
+        let format_url = if file_url_only {
+            crate::model::fcp7_file_url
+        } else {
+            crate::model::file_url
+        };
         if let Some(new) = replacements
             .iter()
-            .find_map(|(old, new)| (old == &path).then(|| crate::model::file_url(new)))
+            .find_map(|(old, new)| (old == &path).then(|| format_url(new)))
         {
             return Some(new);
         }

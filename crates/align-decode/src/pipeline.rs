@@ -2452,8 +2452,8 @@ mod tests {
         assert_eq!(count, 2);
         assert_eq!(std::fs::read_to_string(&source).unwrap(), original);
         let fixed = std::fs::read_to_string(destination).unwrap();
-        // Rewritten file URLs use URL separators and the RFC form
-        // `file:///C:/...` on Windows, rather than Path::display's `C:\\...`.
+        // Rewritten file URLs use URL separators and Premiere's
+        // `file://localhost/C%3a/...` form on Windows, rather than Path::display's `C:\\...`.
         assert!(fixed.contains("/found/A.wav</pathurl>"));
         assert!(fixed.contains("/found/B.wav</pathurl>"));
         assert!(!fixed.contains("/gone/"));
