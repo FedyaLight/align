@@ -320,13 +320,54 @@ fn local_file_paths_decode() {
         local_file_path("file:///tmp/my%20clip.mov"),
         Some(PathBuf::from("/tmp/my clip.mov"))
     );
+    assert_eq!(
+        local_file_path("file://localhost/Users/my%20clip.mov"),
+        Some(PathBuf::from("/Users/my clip.mov"))
+    );
+    assert_eq!(
+        local_file_path("FILE://LOCALHOST/Users/Caf%C3%A9%20%231%20%26%202%25.mov"),
+        Some(PathBuf::from("/Users/Café #1 & 2%.mov"))
+    );
     assert_eq!(local_file_path("https://x/y.mov"), None);
     assert_eq!(local_file_path("/tmp/plain.mov"), None);
     assert_eq!(percent_decode("a%20b%2Fc"), "a b/c");
+    // Windows drive paths (RFC `file:///`, Premiere `file://localhost/D%3a/`,
+    // uppercase `%3A`, unencoded colon, and two-slash `file://D:/`).
+    for url in [
+        "file:///C:/Media/My%20Clip.wav",
+        "file://localhost/C%3a/Media/My%20Clip.wav",
+        "file://localhost/C%3A/Media/My%20Clip.wav",
+        "file://localhost/C:/Media/My%20Clip.wav",
+        "file://C:/Media/My%20Clip.wav",
+    ] {
+        assert_eq!(
+            local_file_path(url),
+            Some(PathBuf::from("C:/Media/My Clip.wav")),
+            "{url}"
+        );
+    }
+    // Windows UNC paths (RFC `file://server/share/...`, legacy 4-slash,
+    // `localhost//server/...`, and percent-encoded backslashes).
     #[cfg(windows)]
+    let expected_unc = PathBuf::from(r"\\server\share\My Folder\a.wav");
+    #[cfg(not(windows))]
+    let expected_unc = PathBuf::from("//server/share/My Folder/a.wav");
+    for url in [
+        "file://server/share/My%20Folder/a.wav",
+        "file:////server/share/My%20Folder/a.wav",
+        "file://localhost//server/share/My%20Folder/a.wav",
+        "file://localhost/%5c%5cserver%5cshare%5cMy%20Folder%5ca.wav",
+    ] {
+        assert_eq!(local_file_path(url), Some(expected_unc.clone()), "{url}");
+    }
+    // FCPXML uses the same file-URL decoding alongside relative paths.
     assert_eq!(
-        local_file_path("file:///C:/Media/My%20Clip.wav"),
-        Some(PathBuf::from("C:/Media/My Clip.wav"))
+        fcpxml_url("file://localhost/Users/my%20clip.mov", Path::new("/base")),
+        PathBuf::from("/Users/my clip.mov")
+    );
+    assert_eq!(
+        fcpxml_url("file://server/share/My%20Folder/a.wav", Path::new("/base")),
+        expected_unc
     );
 }
 
@@ -364,6 +405,62 @@ fn rewrites_only_matching_fcp7_and_fcpxml_media_paths() {
     assert!(fixed.contains("src=\"file:///new/rec.wav\""));
     assert!(fixed.contains("<asset id=\"c\" src=\"file:///unchanged.mov\"/>"));
     assert!(fixed.contains("name=\"Keep &amp; Me\""));
+
+    // Windows drive and UNC replacements write Premiere `<pathurl>` format
+    // for FCP7 XML and RFC 8089 `file://` URLs for FCPXML.
+    let win_replacements = vec![
+        (
+            PathBuf::from("C:/Old/A Clip.mov"),
+            PathBuf::from(r"D:\New\A Clip.mov"),
+        ),
+        (
+            PathBuf::from("C:/Old/rec.wav"),
+            PathBuf::from(r"\\server\share\rec.wav"),
+        ),
+    ];
+    let win_fcp7 = br#"<xmeml><sequence><media><video><track>
+<clipitem><file><pathurl>file://localhost/C%3a/Old/A%20Clip.mov</pathurl></file></clipitem>
+<clipitem><file><pathurl>file:///C:/Old/rec.wav</pathurl></file></clipitem>
+</track></video></media></sequence></xmeml>"#;
+    let fixed_fcp7 = String::from_utf8(
+        rewrite_media_paths(
+            win_fcp7,
+            &win_replacements,
+            &Relocation::none(Path::new("/old")),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        fixed_fcp7.contains("<pathurl>file://localhost/D%3a/New/A%20Clip.mov</pathurl>"),
+        "{fixed_fcp7}"
+    );
+    assert!(
+        fixed_fcp7.contains("<pathurl>file://server/share/rec.wav</pathurl>"),
+        "{fixed_fcp7}"
+    );
+
+    let win_fcpxml = br#"<fcpxml><resources>
+<asset id="a"><media-rep kind="original-media" src="file:///C:/Old/A%20Clip.mov"/></asset>
+<asset id="b"><media-rep kind="original-media" src="file:///C:/Old/rec.wav"/></asset>
+</resources></fcpxml>"#;
+    let fixed_fcpxml = String::from_utf8(
+        rewrite_media_paths(
+            win_fcpxml,
+            &win_replacements,
+            &Relocation::none(Path::new("/old")),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        fixed_fcpxml.contains("src=\"file:///D:/New/A%20Clip.mov\""),
+        "{fixed_fcpxml}"
+    );
+    assert!(
+        fixed_fcpxml.contains("src=\"file://server/share/rec.wav\""),
+        "{fixed_fcpxml}"
+    );
 }
 
 #[test]
@@ -1440,4 +1537,25 @@ fn fcpxml_picture_clip_does_not_claim_the_camera_sound() {
     };
     assert!(!video("picture").include_embedded_audio);
     assert!(video("both").include_embedded_audio);
+}
+
+#[test]
+fn local_file_path_handles_non_ascii_prefix_boundaries() {
+    // Non-ASCII character straddling byte 7 (`file://`) and byte 10 (`localhost/`).
+    assert_eq!(local_file_path("Папка/камера.mov"), None);
+    assert_eq!(
+        local_file_path("file://сервер/share/a.wav"),
+        Some(unc("сервер/share/a.wav"))
+    );
+}
+
+fn unc(host_and_path: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(format!(r"\\{}", host_and_path.replace('/', r"\")))
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(format!("//{host_and_path}"))
+    }
 }

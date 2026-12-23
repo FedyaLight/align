@@ -87,29 +87,76 @@ pub(super) fn fcp7_files_by_id(doc: &XmlDoc) -> HashMap<String, usize> {
     map
 }
 
-/// file:// URL → local path (percent-decoded). Non-file URLs are None.
+/// `file://` URL → local or UNC path (percent-decoded). Non-file URLs are `None`.
 pub(super) fn local_file_path(value: &str) -> Option<PathBuf> {
-    let rest = value
-        .strip_prefix("file://")
-        .or_else(|| value.strip_prefix("FILE://"))?;
-    let rest = rest
-        .strip_prefix("localhost/")
-        .or_else(|| rest.strip_prefix("localhost"))
-        .unwrap_or(rest);
-    Some(decoded_file_url_path(rest))
+    if !value
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file://"))
+    {
+        return None;
+    }
+    let rest = &value[7..];
+    let local = if rest.starts_with('/') {
+        Some(rest)
+    } else if rest
+        .as_bytes()
+        .get(..10)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"localhost/"))
+    {
+        // Keep the leading `/` so POSIX paths stay absolute (`/Users/...`).
+        Some(&rest[9..])
+    } else if rest.eq_ignore_ascii_case("localhost") {
+        Some("/")
+    } else {
+        None
+    };
+    if let Some(path) = local {
+        return Some(decoded_file_url_path(path));
+    }
+    // Non-empty authority other than `localhost`: either a Windows UNC host
+    // (`file://server/share/...`) or a malformed drive URL (`file://C:/...`).
+    let decoded = percent_decode(rest);
+    if is_windows_drive_path(&decoded) {
+        return Some(PathBuf::from(decoded));
+    }
+    Some(unc_path_buf(&decoded))
+}
+
+fn is_windows_drive_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || matches!(bytes[2], b'/' | b'\\'))
+}
+
+fn unc_path_buf(host_and_path: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(format!(r"\\{}", host_and_path.replace('/', r"\")))
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(format!("//{host_and_path}"))
+    }
 }
 
 pub(super) fn decoded_file_url_path(value: &str) -> PathBuf {
     let decoded = percent_decode(value);
-    #[cfg(windows)]
-    if decoded.as_bytes().first() == Some(&b'/')
-        && decoded
-            .as_bytes()
-            .get(1)
-            .is_some_and(u8::is_ascii_alphabetic)
-        && decoded.as_bytes().get(2) == Some(&b':')
-    {
-        return PathBuf::from(&decoded[1..]);
+    if let Some(rest) = decoded.strip_prefix('/') {
+        if is_windows_drive_path(rest) {
+            return PathBuf::from(rest);
+        }
+        if let Some(unc) = rest.strip_prefix(r"\\") {
+            return unc_path_buf(&unc.replace('\\', "/"));
+        }
+        if let Some(unc) = rest.strip_prefix('/')
+            && !unc.is_empty()
+            && !unc.starts_with('/')
+        {
+            return unc_path_buf(unc);
+        }
     }
     PathBuf::from(decoded)
 }

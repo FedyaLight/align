@@ -989,13 +989,7 @@ pub fn file_name(path: &Path) -> String {
         .to_string()
 }
 
-/// `file://` URL for a local path in the form editors expect on every
-/// platform: `/Users/a b.wav` becomes `file:///Users/a%20b.wav` and
-/// `D:\Media\a.wav` becomes `file:///D:/Media/a.wav`. Unreserved characters,
-/// `/` and the drive colon pass through; everything else is percent-encoded
-/// as UTF-8.
-pub fn file_url(path: &Path) -> String {
-    let path = path.to_string_lossy().replace('\\', "/");
+fn percent_encode_url_path(path: &str) -> String {
     let mut encoded = String::with_capacity(path.len());
     for byte in path.bytes() {
         if byte.is_ascii_alphanumeric() || b"-._~/:".contains(&byte) {
@@ -1004,11 +998,67 @@ pub fn file_url(path: &Path) -> String {
             encoded.push_str(&format!("%{byte:02X}"));
         }
     }
+    encoded
+}
+
+fn split_unc(normalized: &str) -> Option<(&str, &str)> {
+    let rest = normalized.strip_prefix("//")?;
+    let (host, tail) = rest.split_once('/')?;
+    if host.is_empty() || host == "." || host == "?" || tail.is_empty() {
+        return None;
+    }
+    Some((host, tail))
+}
+
+fn is_windows_drive(normalized: &str) -> bool {
+    let bytes = normalized.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'/')
+}
+
+/// `file://` URL for a local or UNC path in standard RFC 8089 form:
+/// `/Users/a b.wav` becomes `file:///Users/a%20b.wav`, `D:\Media\a.wav`
+/// becomes `file:///D:/Media/a.wav`, and `\\server\share\a.wav` becomes
+/// `file://server/share/a.wav`. Windows verbatim prefixes (`\\?\`,
+/// `\\?\UNC\`) are stripped first. Unreserved characters, `/` and `:` pass
+/// through; everything else is percent-encoded as UTF-8.
+pub fn file_url(path: &Path) -> String {
+    let plain = strip_verbatim(path);
+    let normalized = plain.to_string_lossy().replace('\\', "/");
+    if let Some((host, tail)) = split_unc(&normalized) {
+        return format!(
+            "file://{}/{}",
+            percent_encode_url_path(host),
+            percent_encode_url_path(tail)
+        );
+    }
+    let encoded = percent_encode_url_path(&normalized);
     if encoded.starts_with('/') {
         format!("file://{encoded}")
     } else {
         format!("file:///{encoded}")
     }
+}
+
+/// FCP 7 XML (`<pathurl>`) `file://` URL for Premiere Pro and Resolve.
+///
+/// On Windows, Premiere Pro expects local drive paths with the `localhost`
+/// host and a percent-encoded drive colon (`file://localhost/D%3a/Media/a.wav`);
+/// without `localhost`, `file:///D:/...` loses only `file:` and turns into
+/// `\\\D:\...` on import. UNC network paths use RFC 8089 `file://server/share/...`
+/// (which Premiere resolves to `\\server\share\...`), and POSIX paths keep
+/// `file:///Users/...`.
+pub fn fcp7_file_url(path: &Path) -> String {
+    let plain = strip_verbatim(path);
+    let normalized = plain.to_string_lossy().replace('\\', "/");
+    if is_windows_drive(&normalized) {
+        let drive = normalized.as_bytes()[0] as char;
+        let rest = percent_encode_url_path(&normalized[2..]);
+        return format!("file://localhost/{drive}%3a{rest}");
+    }
+    file_url(&plain)
 }
 
 /// `std::fs::canonicalize` without Windows' verbatim prefix. Paths that
@@ -1021,8 +1071,12 @@ pub fn canonical_path(path: &Path) -> std::io::Result<std::path::PathBuf> {
 
 fn strip_verbatim(path: &Path) -> std::path::PathBuf {
     let text = path.to_string_lossy();
-    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
-        return std::path::PathBuf::from(format!(r"\\{unc}"));
+    if text
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"\\?\UNC\"))
+    {
+        return std::path::PathBuf::from(format!(r"\\{}", &text[8..]));
     }
     match text.strip_prefix(r"\\?\") {
         // Only drive paths: other verbatim forms have no plain equivalent.
@@ -1046,8 +1100,57 @@ mod tests {
             "file:///D:/Media/Scene%201/a.wav"
         );
         assert_eq!(
-            file_url(Path::new("/tmp/Café.mov")),
-            "file:///tmp/Caf%C3%A9.mov"
+            file_url(Path::new("/tmp/Café #1 & 2%.mov")),
+            "file:///tmp/Caf%C3%A9%20%231%20%26%202%25.mov"
+        );
+        // Non-ASCII character straddling byte 8 (the `\\?\UNC\` prefix length).
+        assert_eq!(
+            file_url(Path::new("/Users/Фёдор/clip.mov")),
+            "file:///Users/%D0%A4%D1%91%D0%B4%D0%BE%D1%80/clip.mov"
+        );
+        assert_eq!(
+            file_url(Path::new(r"\\server\share\My Folder\a.wav")),
+            "file://server/share/My%20Folder/a.wav"
+        );
+        assert_eq!(
+            file_url(Path::new("//server/share/My Folder/a.wav")),
+            "file://server/share/My%20Folder/a.wav"
+        );
+        assert_eq!(
+            file_url(Path::new(r"\\?\D:\Media\Scene 1\a.wav")),
+            "file:///D:/Media/Scene%201/a.wav"
+        );
+        assert_eq!(
+            file_url(Path::new(r"\\?\UNC\server\share\folder\a.wav")),
+            "file://server/share/folder/a.wav"
+        );
+    }
+
+    #[test]
+    fn fcp7_file_urls_use_localhost_for_windows_drives_and_rfc_for_unc() {
+        assert_eq!(
+            fcp7_file_url(Path::new(r"D:\Media\Scene 1\a.wav")),
+            "file://localhost/D%3a/Media/Scene%201/a.wav"
+        );
+        assert_eq!(
+            fcp7_file_url(Path::new(r"c:\Shoot\Café #1 & 2%.mov")),
+            "file://localhost/c%3a/Shoot/Caf%C3%A9%20%231%20%26%202%25.mov"
+        );
+        assert_eq!(
+            fcp7_file_url(Path::new(r"\\?\D:\Media\Scene 1\a.wav")),
+            "file://localhost/D%3a/Media/Scene%201/a.wav"
+        );
+        assert_eq!(
+            fcp7_file_url(Path::new(r"\\server\share\My Folder\Café #1 & 2%.wav")),
+            "file://server/share/My%20Folder/Caf%C3%A9%20%231%20%26%202%25.wav"
+        );
+        assert_eq!(
+            fcp7_file_url(Path::new(r"\\?\UNC\server\share\folder\a.wav")),
+            "file://server/share/folder/a.wav"
+        );
+        assert_eq!(
+            fcp7_file_url(Path::new("/Users/a b/Café #1 & 2%.wav")),
+            "file:///Users/a%20b/Caf%C3%A9%20%231%20%26%202%25.wav"
         );
     }
 

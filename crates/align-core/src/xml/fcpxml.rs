@@ -108,12 +108,8 @@ pub(super) fn inside_media(doc: &XmlDoc, mut idx: usize) -> bool {
 /// An FCPXML media location: a file URL, or a URL relative to the folder of
 /// the document (`base`), which FCPXML allows. Other URL schemes are kept.
 pub(super) fn fcpxml_url(src: &str, base: &Path) -> PathBuf {
-    if let Some(rest) = src.strip_prefix("file://") {
-        let rest = rest
-            .strip_prefix("localhost/")
-            .or_else(|| rest.strip_prefix("localhost"))
-            .unwrap_or(rest);
-        decoded_file_url_path(rest)
+    if let Some(path) = local_file_path(src) {
+        path
     } else if src.contains("://") {
         PathBuf::from(src)
     } else {
