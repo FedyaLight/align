@@ -600,11 +600,21 @@ fn next_buffer(
 /// How long a window read through AVFoundation may take; reads normally
 /// take milliseconds.
 const WINDOW_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long an idle AVFoundation window worker keeps thread-local assets.
+const WINDOW_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Reserve before launching: even simultaneous timeouts can leave at most
 /// four live window readers. A late return (or panic) releases its slot.
-#[derive(Default)]
-struct WindowReaders(std::sync::Arc<PoolInner>);
+struct WindowReaders {
+    inner: std::sync::Arc<PoolInner>,
+    idle_timeout: std::time::Duration,
+}
+
+impl Default for WindowReaders {
+    fn default() -> Self {
+        Self::with_idle_timeout(WINDOW_IDLE_TIMEOUT)
+    }
+}
 
 #[derive(Default)]
 struct PoolInner {
@@ -612,10 +622,18 @@ struct PoolInner {
     wake: std::sync::Condvar,
 }
 
+struct IdleWorker {
+    id: u64,
+    sender: mpsc::Sender<WindowTask>,
+    exited: mpsc::Receiver<()>,
+}
+
 #[derive(Default)]
 struct PoolState {
     active: Vec<std::sync::Arc<WindowRead>>,
-    idle: Vec<mpsc::Sender<WindowTask>>,
+    idle: Vec<IdleWorker>,
+    sessions: usize,
+    next_worker_id: u64,
 }
 
 struct WindowRead {
@@ -627,6 +645,46 @@ static WINDOW_READERS: std::sync::LazyLock<WindowReaders> =
     std::sync::LazyLock::new(Default::default);
 const WINDOW_LIMIT: usize = 4;
 
+struct WindowSession<'a>(&'a WindowReaders);
+
+impl<'a> WindowSession<'a> {
+    fn new(readers: &'a WindowReaders) -> Self {
+        let mut state = readers
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.sessions += 1;
+        drop(state);
+        Self(readers)
+    }
+}
+
+impl Drop for WindowSession<'_> {
+    fn drop(&mut self) {
+        let idle = {
+            let mut state = self
+                .0
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.sessions = state.sessions.saturating_sub(1);
+            if state.sessions == 0 {
+                std::mem::take(&mut state.idle)
+            } else {
+                Vec::new()
+            }
+        };
+        let waiters: Vec<_> = idle.into_iter().map(|worker| worker.exited).collect();
+        let deadline = std::time::Instant::now() + self.0.idle_timeout;
+        for exited in waiters {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let _ = exited.recv_timeout(remaining);
+        }
+    }
+}
+
 struct WindowTask {
     guard: ReleaseGuard,
     run: Box<dyn FnOnce() + Send>,
@@ -635,7 +693,7 @@ struct WindowTask {
 
 struct ReleaseGuard {
     read: Option<std::sync::Arc<WindowRead>>,
-    worker_tx: Option<mpsc::Sender<WindowTask>>,
+    worker: Option<IdleWorker>,
     pool: std::sync::Arc<PoolInner>,
 }
 
@@ -645,25 +703,51 @@ impl Drop for ReleaseGuard {
         let Some(read) = self.read.take() else {
             return;
         };
-        let mut state = self
-            .pool
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let timed_out = read.timed_out.load(Ordering::Relaxed);
-        state.active.retain(|r| !Arc::ptr_eq(r, &read));
-        if !timed_out
-            && !std::thread::panicking()
-            && state.idle.len() < WINDOW_LIMIT
-            && let Some(sender) = self.worker_tx.take()
-        {
-            state.idle.push(sender);
-        }
-        self.pool.wake.notify_all();
+        let discarded = {
+            let mut state = self
+                .pool
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let timed_out = read.timed_out.load(Ordering::Relaxed);
+            state.active.retain(|r| !Arc::ptr_eq(r, &read));
+            let worker = self.worker.take();
+            let discarded = if !timed_out
+                && !std::thread::panicking()
+                && state.sessions > 0
+                && state.idle.len() < WINDOW_LIMIT
+            {
+                if let Some(worker) = worker {
+                    state.idle.push(worker);
+                }
+                None
+            } else {
+                worker
+            };
+            self.pool.wake.notify_all();
+            discarded
+        };
+        drop(discarded);
     }
 }
 
 impl WindowReaders {
+    fn with_idle_timeout(idle_timeout: std::time::Duration) -> Self {
+        Self {
+            inner: std::sync::Arc::default(),
+            idle_timeout,
+        }
+    }
+
+    fn has_session(&self) -> bool {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sessions
+            > 0
+    }
+
     fn within<T: Send + 'static>(
         &self,
         path: &Path,
@@ -671,9 +755,9 @@ impl WindowReaders {
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {
         use std::sync::{Arc, Mutex, atomic::Ordering};
-        let deadline = std::time::Instant::now() + limit;
+        let wait_deadline = std::time::Instant::now() + limit;
         let mut state = self
-            .0
+            .inner
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -690,12 +774,12 @@ impl WindowReaders {
             if state.active.len() < WINDOW_LIMIT {
                 break;
             }
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let remaining = wait_deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
                 return None;
             }
             let (next, timeout) = self
-                .0
+                .inner
                 .wake
                 .wait_timeout(state, remaining)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -714,8 +798,8 @@ impl WindowReaders {
         let mut pending = Some(WindowTask {
             guard: ReleaseGuard {
                 read: Some(read.clone()),
-                worker_tx: None,
-                pool: self.0.clone(),
+                worker: None,
+                pool: self.inner.clone(),
             },
             run: Box::new(move || {
                 let result = work();
@@ -724,24 +808,54 @@ impl WindowReaders {
             }),
             done: done_tx,
         });
-        while let Some(sender) = state.idle.pop() {
+        while let Some(worker) = state.idle.pop() {
             let mut task = pending.take().unwrap();
-            task.guard.worker_tx = Some(sender.clone());
+            let sender = worker.sender.clone();
+            task.guard.worker = Some(worker);
             match sender.send(task) {
                 Ok(()) => break,
                 Err(err) => {
                     let mut task = err.0;
-                    task.guard.worker_tx = None;
+                    task.guard.worker = None;
                     pending = Some(task);
                 }
             }
         }
         if let Some(mut task) = pending {
             let (sender, receive) = mpsc::channel::<WindowTask>();
+            let (exit_tx, exited) = mpsc::channel::<()>();
+            let idle_timeout = self.idle_timeout;
+            let pool = self.inner.clone();
+            let id = state.next_worker_id;
+            state.next_worker_id += 1;
             if std::thread::Builder::new()
                 .name("align-avfoundation-window".into())
                 .spawn(move || {
-                    for task in receive {
+                    loop {
+                        let task = match receive.recv_timeout(idle_timeout) {
+                            Ok(task) => task,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                // Remove ourselves under the pool lock so a caller
+                                // cannot send a task into an expiring worker.
+                                let removed = {
+                                    let mut state = pool
+                                        .state
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    state
+                                        .idle
+                                        .iter()
+                                        .position(|w| w.id == id)
+                                        .map(|pos| state.idle.swap_remove(pos))
+                                };
+                                drop(removed);
+                                match receive.try_recv() {
+                                    Ok(task) => task,
+                                    Err(_) => break,
+                                }
+                            }
+                        };
                         let guard = task.guard;
                         let run = task.run;
                         let done = task.done;
@@ -749,35 +863,45 @@ impl WindowReaders {
                         drop(guard);
                         let _ = done.send(());
                     }
+                    drop(receive);
+                    objc2::rc::autoreleasepool(|_| {
+                        ASSET_CACHE.with_borrow_mut(|cache| cache.clear());
+                    });
+                    drop(exit_tx);
                 })
                 .is_err()
             {
                 task.guard.read.take();
                 return None;
             }
-            task.guard.worker_tx = Some(sender.clone());
+            task.guard.worker = Some(IdleWorker {
+                id,
+                sender: sender.clone(),
+                exited,
+            });
             if let Err(err) = sender.send(task) {
                 let mut task = err.0;
-                task.guard.worker_tx = None;
+                task.guard.worker = None;
                 task.guard.read.take();
                 return None;
             }
         }
         state.active.push(read.clone());
         drop(state);
-        match done_rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+        // Queue wait time must not eat into the fresh AVFoundation read budget.
+        match done_rx.recv_timeout(limit) {
             Ok(()) => slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take(),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let _state = self
-                    .0
+                    .inner
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 read.timed_out.store(true, Ordering::Relaxed);
-                self.0.wake.notify_all();
+                self.inner.wake.notify_all();
                 drop(_state);
                 eprintln!(
                     "warning: AVFoundation timed out reading {}; using portable decoding",
@@ -1004,6 +1128,73 @@ fn is_mxf(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("mxf"))
 }
 
+impl AppleNativeBackend {
+    fn window(
+        &self,
+        use_cache: bool,
+        path: &Path,
+        start_seconds: f64,
+        duration_seconds: f64,
+        source: AudioAnalysisSource,
+    ) -> Result<(f64, Vec<f32>), DecodeError> {
+        if is_mxf(path) {
+            return crate::portable::PortableBackend.decode_window_16k(
+                path,
+                start_seconds,
+                duration_seconds,
+                source,
+            );
+        }
+        if source == AudioAnalysisSource::AllMixed {
+            let stream_count = audio_stream_count(path)?;
+            return crate::mix::decode_all_streams_window_16k(
+                self,
+                path,
+                stream_count,
+                start_seconds,
+                duration_seconds,
+            );
+        }
+        // Reuse the PCM reader selected for this window. Compressed movies
+        // retain AVFoundation's native timeline and seek behavior.
+        let stream = source.stream_index();
+        let reader = if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+        {
+            crate::sym::AudioReader::validated(path, stream).ok()
+        } else {
+            crate::sym::AudioReader::pcm(path, stream)
+        };
+        if let Some(reader) = reader
+            && let Ok(window) = reader.decode_window(start_seconds, duration_seconds, source)
+        {
+            return Ok(window);
+        }
+        // AVAssetReader has been seen to block for good inside startReading
+        // and copyNextSampleBuffer. A window it does not deliver in time is
+        // read by the portable engine, and the blocked reader is left behind.
+        let portable = || {
+            crate::portable::PortableBackend.decode_window_16k(
+                path,
+                start_seconds,
+                duration_seconds,
+                source,
+            )
+        };
+        let owned = path.to_path_buf();
+        WINDOW_READERS
+            .within(path, WINDOW_DEADLINE, move || {
+                if use_cache {
+                    avfoundation_window_cached(&owned, start_seconds, duration_seconds, source)
+                } else {
+                    avfoundation_window(&owned, start_seconds, duration_seconds, source)
+                }
+            })
+            .unwrap_or_else(portable)
+    }
+}
+
 impl MediaBackend for AppleNativeBackend {
     fn kind(&self) -> BackendKind {
         BackendKind::AppleNative
@@ -1177,57 +1368,21 @@ impl MediaBackend for AppleNativeBackend {
         duration_seconds: f64,
         source: AudioAnalysisSource,
     ) -> Result<(f64, Vec<f32>), DecodeError> {
-        if is_mxf(path) {
-            return crate::portable::PortableBackend.decode_window_16k(
-                path,
-                start_seconds,
-                duration_seconds,
-                source,
-            );
-        }
-        if source == AudioAnalysisSource::AllMixed {
-            let stream_count = audio_stream_count(path)?;
-            return crate::mix::decode_all_streams_window_16k(
-                self,
-                path,
-                stream_count,
-                start_seconds,
-                duration_seconds,
-            );
-        }
-        // Reuse the PCM reader selected for this window. Compressed movies
-        // retain AVFoundation's native timeline and seek behavior.
-        let stream = source.stream_index();
-        let reader = if path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
-        {
-            crate::sym::AudioReader::validated(path, stream).ok()
-        } else {
-            crate::sym::AudioReader::pcm(path, stream)
-        };
-        if let Some(reader) = reader
-            && let Ok(window) = reader.decode_window(start_seconds, duration_seconds, source)
-        {
-            return Ok(window);
-        }
-        // AVAssetReader has been seen to block for good inside startReading
-        // and copyNextSampleBuffer. A window it does not deliver in time is
-        // read by the portable engine, and the blocked reader is left behind.
-        let portable = || {
-            crate::portable::PortableBackend.decode_window_16k(
-                path,
-                start_seconds,
-                duration_seconds,
-                source,
-            )
-        };
-        let owned = path.to_path_buf();
-        WINDOW_READERS
-            .within(path, WINDOW_DEADLINE, move || {
-                avfoundation_window_cached(&owned, start_seconds, duration_seconds, source)
-            })
-            .unwrap_or_else(portable)
+        self.window(
+            WINDOW_READERS.has_session(),
+            path,
+            start_seconds,
+            duration_seconds,
+            source,
+        )
+    }
+
+    fn window_decoder(&self) -> crate::backend::WindowDecoder<'_> {
+        let session = WindowSession::new(&WINDOW_READERS);
+        Box::new(move |path, start, duration, source| {
+            let _ = &session;
+            self.window(true, path, start, duration, source)
+        })
     }
 
     fn decode_native(
@@ -1664,6 +1819,239 @@ mod tests {
         for handle in handles {
             assert!(handle.join().unwrap().is_some());
         }
+    }
+
+    fn process_holds_file(target: &Path) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(expected) = std::fs::canonicalize(target) else {
+            return false;
+        };
+        let Ok(entries) = std::fs::read_dir("/dev/fd") else {
+            return false;
+        };
+        let mut buf = vec![0u8; libc::PATH_MAX as usize];
+        for entry in entries.flatten() {
+            let Some(fd) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<i32>().ok())
+            else {
+                continue;
+            };
+            let rc = unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) };
+            if rc == 0 {
+                let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                let opened = Path::new(std::ffi::OsStr::from_bytes(&buf[..len]));
+                if opened == expected {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn requests_at_idle_expiry_boundary_never_drop_tasks() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        let readers = Arc::new(WindowReaders::with_idle_timeout(Duration::from_millis(2)));
+        let session = WindowSession::new(&readers);
+        std::thread::scope(|scope| {
+            for t in 0..4usize {
+                let readers = readers.clone();
+                scope.spawn(move || {
+                    for i in 0..15usize {
+                        std::thread::sleep(Duration::from_millis(((t + i) % 4 + 1) as u64));
+                        let path = PathBuf::from(format!("expiry-{t}-{i}.mov"));
+                        let value = readers.within(&path, Duration::from_secs(2), move || {
+                            std::thread::sleep(Duration::from_millis(1));
+                            t * 100 + i
+                        });
+                        assert_eq!(value, Some(t * 100 + i));
+                    }
+                });
+            }
+        });
+        drop(session);
+        assert!(
+            readers
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .idle
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn queue_wait_does_not_consume_read_timeout() {
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+        let readers = Arc::new(WindowReaders::default());
+        let (started_tx, started_rx) = mpsc::channel();
+        let mut handles = Vec::new();
+        for i in 0..WINDOW_LIMIT {
+            let readers = readers.clone();
+            let started = started_tx.clone();
+            handles.push(std::thread::spawn(move || {
+                let path = PathBuf::from(format!("hold-{i}.mov"));
+                readers.within(&path, Duration::from_secs(2), move || {
+                    started.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(35));
+                    i
+                })
+            }));
+        }
+        for _ in 0..WINDOW_LIMIT {
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        // Waiting ~35 ms plus running ~35 ms exceeds the 60 ms limit if shared.
+        let value = readers.within(Path::new("queued.mov"), Duration::from_millis(60), || {
+            std::thread::sleep(Duration::from_millis(35));
+            99
+        });
+        assert_eq!(value, Some(99));
+        for handle in handles {
+            assert!(handle.join().unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn window_decoder_and_idle_expiry_release_open_movie_handles() {
+        use std::time::{Duration, Instant};
+        let Some(ffmpeg) = crate::ff::test_ffmpeg() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mp4 = dir.path().join("cached.mp4");
+        let status = std::process::Command::new(&ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=64x36:rate=25:duration=3",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=3",
+                "-c:v",
+                "mpeg4",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(&mp4)
+            .status()
+            .unwrap();
+        assert!(status.success(), "could not create AAC fixture");
+
+        let decoder = AppleNativeBackend.window_decoder();
+        decoder(&mp4, 0.2, 0.8, AudioAnalysisSource::Automatic).unwrap();
+        decoder(&mp4, 1.0, 0.8, AudioAnalysisSource::Automatic).unwrap();
+        drop(decoder);
+        assert!(
+            WINDOW_READERS
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .idle
+                .is_empty()
+        );
+        let start = Instant::now();
+        while process_holds_file(&mp4) {
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "AVURLAsset handle remained open after dropping window_decoder"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let readers = WindowReaders::with_idle_timeout(Duration::from_millis(50));
+        let session = WindowSession::new(&readers);
+        for window_start in [0.2, 1.0] {
+            let owned = mp4.clone();
+            readers
+                .within(&mp4, WINDOW_DEADLINE, move || {
+                    avfoundation_window_cached(
+                        &owned,
+                        window_start,
+                        0.8,
+                        AudioAnalysisSource::Automatic,
+                    )
+                })
+                .expect("window completed")
+                .unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(120));
+        let start = Instant::now();
+        while process_holds_file(&mp4) {
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "AVURLAsset handle remained open after idle worker expiry"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let owned = mp4.clone();
+        readers
+            .within(&mp4, WINDOW_DEADLINE, move || {
+                avfoundation_window_cached(&owned, 0.5, 0.5, AudioAnalysisSource::Automatic)
+            })
+            .expect("respawned worker completed")
+            .unwrap();
+        drop(session);
+        let start = Instant::now();
+        while process_holds_file(&mp4) {
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "AVURLAsset handle remained open after dropping session"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn non_canonical_frame_rate_movie_keeps_avfoundation_frame_duration() {
+        let Some(ffmpeg) = crate::ff::test_ffmpeg() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mov = dir.path().join("fps15.mov");
+        let status = std::process::Command::new(&ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=64x36:r=15:d=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=r=48000:d=1",
+                "-c:v",
+                "mpeg4",
+                "-c:a",
+                "pcm_s16le",
+                "-shortest",
+            ])
+            .arg(&mov)
+            .status()
+            .unwrap();
+        assert!(status.success(), "could not create 15 fps fixture");
+        assert!(AppleNativeBackend.local_inspection(&mov).is_none());
+        let report = AppleNativeBackend.inspect(&mov).unwrap();
+        let duration = report
+            .video
+            .unwrap()
+            .frame_duration
+            .expect("15 fps frame duration");
+        assert_eq!(duration.value * 15, i64::from(duration.timescale));
     }
 
     #[test]

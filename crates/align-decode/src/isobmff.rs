@@ -633,14 +633,7 @@ pub(crate) fn has_sbr_audio(path: &Path) -> bool {
         })
 }
 
-pub(crate) fn local_iso_inspection<'a>(
-    path: &'a std::path::Path,
-    strict_video_table: bool,
-) -> Option<crate::backend::Inspection<'a>> {
-    if !is_candidate(path) {
-        return None;
-    }
-    let movie = shared_movie(path)?;
+fn local_probe(movie: &Movie, strict_video_table: bool) -> Option<ProbeReport> {
     if movie.audio().any(|t| t.sbr_from_header() != Some(false)) {
         return None;
     }
@@ -664,14 +657,29 @@ pub(crate) fn local_iso_inspection<'a>(
         return None;
     }
     let report = movie.probe()?;
+    if report.audio_streams.len() != movie.audio().count() {
+        return None;
+    }
     if report.has_video
-        && report
-            .video
-            .as_ref()
-            .is_none_or(|v| v.mode == align_core::VideoFrameRateMode::Unknown)
+        && report.video.as_ref().is_none_or(|v| {
+            v.mode == align_core::VideoFrameRateMode::Unknown
+                || (strict_video_table && v.frame_duration.is_none())
+        })
     {
         return None;
     }
+    Some(report)
+}
+
+pub(crate) fn local_iso_inspection<'a>(
+    path: &'a std::path::Path,
+    strict_video_table: bool,
+) -> Option<crate::backend::Inspection<'a>> {
+    if !is_candidate(path) {
+        return None;
+    }
+    let movie = shared_movie(path)?;
+    let report = local_probe(&movie, strict_video_table)?;
     if report
         .video
         .as_ref()
@@ -1697,6 +1705,41 @@ mod tests {
         std::fs::write(&junk, b"\0\0\0\x10ftypqt  \0\0\0\0garbage").unwrap();
         assert!(inspect(&junk).is_none());
         assert!(inspect(Path::new("clip.mxf")).is_none());
+    }
+
+    #[test]
+    fn local_probe_declines_unparsed_audio_and_non_canonical_strict_rates() {
+        let dir = tempfile::tempdir().unwrap();
+        let mov = dir.path().join("fps15.mov");
+        if !ffmpeg(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=64x36:r=15:d=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=r=48000:d=1",
+                "-c:v",
+                "mpeg4",
+                "-c:a",
+                "pcm_s16le",
+                "-shortest",
+            ],
+            &mov,
+        ) {
+            eprintln!("SKIP: ffmpeg cannot build 15 fps fixture");
+            return;
+        }
+        assert!(local_iso_inspection(&mov, false).is_some());
+        assert!(local_iso_inspection(&mov, true).is_none());
+        let mut movie = read(&mov).expect("movie");
+        assert!(local_probe(&movie, false).is_some());
+        let mut unparsed = movie.audio().next().expect("audio track").clone();
+        unparsed.audio = None;
+        movie.tracks.push(unparsed);
+        assert!(local_probe(&movie, false).is_none());
     }
 
     #[test]
