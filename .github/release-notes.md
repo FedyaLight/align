@@ -3,20 +3,25 @@ matching, timecode, and recording metadata.
 
 ## What's new in @VERSION@
 
-- **Exports and project saves on external drives and network shares.** Fixed
-  `Operation not supported (os error 45)` when exporting timelines, drift-corrected
-  audio, clean-audio video, or saving `.align` projects to exFAT drives, SMB/NAS
-  shares, and other volumes that do not support exclusive rename (`RENAME_EXCL`).
-  Align keeps the same folder layout, reuses complete prepared audio, avoids
-  extra full-file copies for large media, and automatically repairs truncated
-  prepared WAV files left behind by an interrupted write. Thanks to @Opragopa
-  ([#37](https://github.com/FedyaLight/align/issues/37)) and @Priyanshthehacker
-  ([#38](https://github.com/FedyaLight/align/issues/38)) for reporting the issue.
-- **Overwrite confirmation when re-exporting to the same folder.** If the
-  chosen export folder already contains deliverables from an earlier export,
-  Align now asks whether to **Replace** them or **Choose Folder…** instead of
-  stopping with an error. Original recordings are never modified, and matching
-  prepared audio is still reused.
+- **Faster multi-camera synchronization on cold and cached runs.** Large shoots
+  synchronize noticeably faster across inspection, fingerprinting, coarse
+  matching, short-take flux rescue, fine refinement, and graph solving while
+  producing identical offsets and drift corrections. Highlights include
+  single-pass multi-stream FFmpeg decoding for multi-track containers on Unix,
+  disk-cached AVFoundation video timing inspection and scoped `AVURLAsset`
+  reuse on macOS, a 32 MiB refinement window cache, FFT-accelerated short-take
+  flux rescue, stall-free refinement scheduling, and reused LU factorization
+  during graph solving. Big thanks to @mattv8 for contributing and benchmarking
+  this performance work ([#39](https://github.com/FedyaLight/align/pull/39)).
+- **Windows Premiere XML media paths.** Fixed an issue where Premiere XML and
+  Resolve XML exported on Windows wrote `file:///D:/...` without `localhost`,
+  causing Premiere Pro 2025/2026 to see three leading backslashes (`\\\`) and
+  leave clips offline. Windows local drive paths now export as
+  `file://localhost/D%3a/...`, UNC network shares as `file://server/share/...`,
+  and Windows verbatim prefixes (`\\?\`, `\\?\UNC\`) are stripped cleanly, with
+  matching round-trip support in Align's XML importer. Thanks to @Rayan-Refoua
+  for reporting and testing the issue on Windows
+  ([#36](https://github.com/FedyaLight/align/issues/36)).
 
 ## Downloads
 
